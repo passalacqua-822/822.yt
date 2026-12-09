@@ -1,0 +1,622 @@
+import Foundation
+import AppKit
+
+// MARK: - Tools bundled in the app
+
+enum Tools {
+    static var resources: URL { Bundle.main.resourceURL ?? URL(fileURLWithPath: "/") }
+    static var ffmpeg: URL { resources.appendingPathComponent("ffmpeg") }
+    static var ffprobe: URL { resources.appendingPathComponent("ffprobe") }
+    static var deno: URL { resources.appendingPathComponent("deno") }
+    static var bundledYTDLP: URL { resources.appendingPathComponent("yt-dlp") }
+
+    /// yt-dlp lives in Application Support so it can update itself (YouTube changes often).
+    static var supportDir: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser
+        return base.appendingPathComponent("822.YT", isDirectory: true)
+    }
+    static var ytdlp: URL { supportDir.appendingPathComponent("bin/yt-dlp") }
+
+    static var workDir: URL {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return base.appendingPathComponent("822.YT", isDirectory: true)
+    }
+
+    static var bundledVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "YTDLPVersion") as? String ?? ""
+    }
+
+    /// Options given to every yt-dlp call.
+    static var commonArgs: [String] {
+        ["--no-playlist", "--ignore-config",
+         "--ffmpeg-location", resources.path,
+         "--js-runtimes", "deno:\(deno.path)",
+         "--remote-components", "ejs:github"]
+    }
+}
+
+// MARK: - Running a command
+
+struct RunResult {
+    var status: Int32
+    var stdout: Data
+    var stderr: String
+}
+
+/// Runs a program and streams its output line by line. Keeps a handle so the run can be cancelled.
+final class Runner: @unchecked Sendable {
+    private let lock = NSLock()
+    private var process: Process?
+    private var cancelled = false
+
+    var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
+
+    func cancel() {
+        lock.lock(); cancelled = true; let p = process; lock.unlock()
+        if let p, p.isRunning { p.terminate() }
+    }
+
+    func run(_ exe: URL, _ args: [String], keepStdout: Bool = false,
+             onLine: (@Sendable (String) -> Void)? = nil) async -> RunResult {
+        await withCheckedContinuation { cont in
+            let p = Process()
+            p.executableURL = exe
+            p.arguments = args
+            var env = ProcessInfo.processInfo.environment
+            env["PATH"] = Tools.resources.path + ":/usr/bin:/bin:/usr/sbin:/sbin"
+            env["DENO_NO_UPDATE_CHECK"] = "1"
+            env["DENO_DIR"] = Tools.workDir.appendingPathComponent("deno").path
+            p.environment = env
+            let out = Pipe(), err = Pipe()
+            p.standardOutput = out
+            p.standardError = err
+            p.standardInput = FileHandle.nullDevice
+
+            let state = OutputState(keepStdout: keepStdout, onLine: onLine)
+            let group = DispatchGroup()
+            group.enter(); group.enter(); group.enter()
+            // Each pipe is read on its own thread until the program closes it.
+            DispatchQueue.global(qos: .userInitiated).async {
+                let h = out.fileHandleForReading
+                while true { let d = h.availableData; if d.isEmpty { break }; state.stdout(d) }
+                group.leave()
+            }
+            DispatchQueue.global(qos: .userInitiated).async {
+                let h = err.fileHandleForReading
+                while true { let d = h.availableData; if d.isEmpty { break }; state.stderr(d) }
+                group.leave()
+            }
+            p.terminationHandler = { _ in group.leave() }
+
+            var launchError: String?
+            lock.lock()
+            if cancelled {
+                launchError = ""
+            } else {
+                do { try p.run(); process = p } catch { launchError = error.localizedDescription }
+            }
+            lock.unlock()
+            if launchError != nil {
+                // Nothing runs: close the pipes so the reader threads stop.
+                try? out.fileHandleForWriting.close()
+                try? err.fileHandleForWriting.close()
+                group.leave()
+            }
+            group.notify(queue: .global(qos: .userInitiated)) {
+                state.flush()
+                if let e = launchError {
+                    cont.resume(returning: RunResult(status: -1, stdout: Data(), stderr: e))
+                } else {
+                    cont.resume(returning: RunResult(status: p.terminationStatus,
+                                                     stdout: state.collected, stderr: state.errTail))
+                }
+            }
+        }
+    }
+}
+
+private final class OutputState: @unchecked Sendable {
+    private let lock = NSLock()
+    private let keepStdout: Bool
+    private let onLine: (@Sendable (String) -> Void)?
+    private var data = Data()
+    private var outBuf = ""
+    private var errBuf = ""
+    private var errLines: [String] = []
+
+    init(keepStdout: Bool, onLine: (@Sendable (String) -> Void)?) {
+        self.keepStdout = keepStdout
+        self.onLine = onLine
+    }
+
+    func stdout(_ d: Data) {
+        lock.lock()
+        if keepStdout { data.append(d) }
+        var lines: [String] = []
+        if onLine != nil { lines = split(&outBuf, d) }
+        lock.unlock()
+        lines.forEach { onLine?($0) }
+    }
+
+    func stderr(_ d: Data) {
+        lock.lock()
+        let lines = split(&errBuf, d)
+        errLines.append(contentsOf: lines)
+        if errLines.count > 60 { errLines.removeFirst(errLines.count - 60) }
+        lock.unlock()
+        lines.forEach { onLine?($0) }
+    }
+
+    func flush() {
+        lock.lock()
+        var rest: [String] = []
+        if !outBuf.isEmpty { rest.append(outBuf); outBuf = "" }
+        if !errBuf.isEmpty { errLines.append(errBuf); rest.append(errBuf); errBuf = "" }
+        lock.unlock()
+        rest.forEach { onLine?($0) }
+    }
+
+    private func split(_ buf: inout String, _ d: Data) -> [String] {
+        buf += String(decoding: d, as: UTF8.self)
+        var lines: [String] = []
+        while let r = buf.rangeOfCharacter(from: CharacterSet(charactersIn: "\r\n")) {
+            let line = String(buf[buf.startIndex..<r.lowerBound])
+            buf.removeSubrange(buf.startIndex..<r.upperBound)
+            if !line.isEmpty { lines.append(line) }
+        }
+        return lines
+    }
+
+    var collected: Data { lock.lock(); defer { lock.unlock() }; return data }
+    var errTail: String { lock.lock(); defer { lock.unlock() }; return errLines.joined(separator: "\n") }
+}
+
+// MARK: - Video information
+
+struct VideoInfo: Equatable {
+    var url: String
+    var title: String
+    var duration: Double
+    var heights: [Int]          // available video heights, highest first
+    var thumbnailURL: URL?
+    var isLive: Bool = false
+}
+
+// MARK: - Choices
+
+enum Quality: Hashable {
+    case best
+    case height(Int)
+}
+
+enum MediaKind: String, CaseIterable, Identifiable {
+    case video = "Vidéo"
+    case audio = "Son seul"
+    var id: String { rawValue }
+}
+
+enum Step: Equatable {
+    case video, audio, convert
+}
+
+struct JobProgress: Equatable {
+    var step: Step = .video
+    var fraction: Double = 0      // 0...1 for the whole job
+    var speed: Double? = nil      // bytes per second
+    var eta: Double? = nil        // seconds
+}
+
+// MARK: - Engine
+
+enum Engine {
+
+    // Copies the bundled yt-dlp to Application Support if missing or older, then asks it to update itself.
+    // Returns the version that will be used, and whether it changed.
+    static func prepareAndUpdate() async -> (version: String?, updated: Bool, online: Bool) {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: Tools.ytdlp.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? fm.createDirectory(at: Tools.workDir, withIntermediateDirectories: true)
+
+        var installed = await version()
+        let bundled = Tools.bundledVersion
+        if installed == nil || (!bundled.isEmpty && (installed ?? "") < bundled) {
+            try? fm.removeItem(at: Tools.ytdlp)
+            try? fm.copyItem(at: Tools.bundledYTDLP, to: Tools.ytdlp)
+            _ = chmod(Tools.ytdlp.path, 0o755)
+            installed = await version()
+        }
+        guard installed != nil else { return (nil, false, false) }
+
+        let r = await Runner().run(Tools.ytdlp, ["-U"])
+        let text = r.stderr + "\n" + String(decoding: r.stdout, as: UTF8.self)
+        let after = await version()
+        let updated = after != installed
+        let online = r.status == 0 || text.localizedCaseInsensitiveContains("up to date") || updated
+        return (after ?? installed, updated, online)
+    }
+
+    static func version() async -> String? {
+        guard FileManager.default.isExecutableFile(atPath: Tools.ytdlp.path) else { return nil }
+        let r = await Runner().run(Tools.ytdlp, ["--version"], keepStdout: true)
+        let v = String(decoding: r.stdout, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        return r.status == 0 && !v.isEmpty ? v : nil
+    }
+
+    // MARK: Analyse
+
+    static func analyse(_ url: String, runner: Runner) async -> Result<VideoInfo, EngineError> {
+        let r = await runner.run(Tools.ytdlp, Tools.commonArgs + ["-J", "--", url], keepStdout: true)
+        if runner.isCancelled { return .failure(.cancelled) }
+        guard r.status == 0,
+              let obj = try? JSONSerialization.jsonObject(with: r.stdout) as? [String: Any] else {
+            return .failure(EngineError.from(r.stderr))
+        }
+        var heights = Set<Int>()
+        for f in obj["formats"] as? [[String: Any]] ?? [] {
+            let vcodec = f["vcodec"] as? String ?? ""
+            guard vcodec != "none", !vcodec.isEmpty || f["height"] != nil else { continue }
+            if let w = f["width"] as? Int, let h = f["height"] as? Int, w > 0, h > 0 {
+                heights.insert(min(w, h))   // vertical videos: use the smaller side, like yt-dlp's "res"
+            } else if let h = f["height"] as? Int, h > 0 {
+                heights.insert(h)
+            }
+        }
+        if heights.isEmpty, let h = obj["height"] as? Int { heights.insert(h) }
+
+        // A JPEG thumbnail is the most reliable to display.
+        var thumb: URL?
+        if let list = obj["thumbnails"] as? [[String: Any]] {
+            let jpgs = list.compactMap { $0["url"] as? String }.filter { $0.contains(".jpg") }
+            if let s = jpgs.last { thumb = URL(string: s) }
+        }
+        if thumb == nil, let s = obj["thumbnail"] as? String { thumb = URL(string: s) }
+
+        let info = VideoInfo(
+            url: url,
+            title: (obj["title"] as? String) ?? "Vidéo",
+            duration: (obj["duration"] as? Double) ?? Double(obj["duration"] as? Int ?? 0),
+            heights: heights.sorted(by: >),
+            thumbnailURL: thumb,
+            isLive: (obj["is_live"] as? Bool) ?? false)
+        return .success(info)
+    }
+
+    // MARK: Download
+
+    /// Downloads, then converts so the file opens in QuickTime and Premiere (if `compatible`).
+    /// Returns the final file.
+    static func download(_ info: VideoInfo, kind: MediaKind, quality: Quality, compatible: Bool,
+                         to folder: URL, runner: Runner,
+                         progress: @escaping @Sendable (JobProgress) -> Void) async -> Result<URL, EngineError> {
+        let fm = FileManager.default
+        let job = Tools.workDir.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try? fm.createDirectory(at: job, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: job) }
+
+        var args = Tools.commonArgs
+        let cap: String = { if case .height(let h) = quality { return ":\(h)" } else { return "" } }()
+        switch kind {
+        case .video:
+            args += ["-f", "bv*+ba/b"]
+            args += ["-S", compatible ? "res\(cap),fps,+hdr,+codec:avc:m4a" : "res\(cap),fps"]
+            args += ["--merge-output-format", "mkv"]
+        case .audio:
+            args += ["-f", "ba[ext=m4a]/ba/b"]
+        }
+        args += ["-P", job.path, "-o", "media.%(ext)s",
+                 "--newline", "--progress",
+                 "--progress-template",
+                 "download:822P|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(info.vcodec)s",
+                 "--print", "after_move:822F|%(filepath)s",
+                 "--", info.url]
+
+        let tracker = DownloadTracker(kind: kind, compatible: compatible, report: progress)
+        let r = await runner.run(Tools.ytdlp, args) { line in tracker.feed(line) }
+        if runner.isCancelled { return .failure(.cancelled) }
+        guard r.status == 0, let file = tracker.file ?? firstMedia(in: job) else {
+            return .failure(EngineError.from(r.stderr))
+        }
+
+        try? fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let name = safeName(info.title)
+
+        if kind == .video && !compatible {
+            let dest = uniqueURL(folder, name, file.pathExtension.isEmpty ? "mkv" : file.pathExtension)
+            do { try fm.moveItem(at: file, to: dest) } catch { return .failure(.disk) }
+            progress(JobProgress(step: .convert, fraction: 1))
+            return .success(dest)
+        }
+
+        // Convert (or just repackage) so QuickTime, Premiere, iPhone and TVs read it.
+        let dest = uniqueURL(folder, name, kind == .audio ? "m4a" : "mp4")
+        let probe = await Probe.read(file)
+        let duration = probe.duration > 0 ? probe.duration : info.duration
+        let base = kind == .audio ? 0.0 : 0.85
+        let report: @Sendable (Double) -> Void = { p in
+            progress(JobProgress(step: .convert, fraction: base + (1 - base) * p))
+        }
+
+        var ok = false
+        for plan in Convert.plans(for: probe, kind: kind) {
+            if runner.isCancelled { break }
+            ok = await Convert.run(file, to: dest, args: plan, duration: duration, runner: runner, progress: report)
+            if ok { break }
+            try? fm.removeItem(at: dest)
+        }
+        if runner.isCancelled { try? fm.removeItem(at: dest); return .failure(.cancelled) }
+        guard ok else { return .failure(.convert) }
+        progress(JobProgress(step: .convert, fraction: 1))
+        return .success(dest)
+    }
+
+    private static func firstMedia(in dir: URL) -> URL? {
+        let items = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
+        return items.first { $0.lastPathComponent.hasPrefix("media.") && !$0.pathExtension.contains("part") }
+    }
+
+    static func safeName(_ title: String) -> String {
+        var s = title.replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: " -")
+            .replacingOccurrences(of: "\\", with: "-")
+            .components(separatedBy: .controlCharacters).joined()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        while s.hasPrefix(".") { s.removeFirst() }
+        if s.count > 150 { s = String(s.prefix(150)).trimmingCharacters(in: .whitespaces) }
+        return s.isEmpty ? "Vidéo" : s
+    }
+
+    static func uniqueURL(_ folder: URL, _ name: String, _ ext: String) -> URL {
+        let fm = FileManager.default
+        var u = folder.appendingPathComponent(name).appendingPathExtension(ext)
+        var n = 2
+        while fm.fileExists(atPath: u.path) {
+            u = folder.appendingPathComponent("\(name) (\(n))").appendingPathExtension(ext)
+            n += 1
+        }
+        return u
+    }
+}
+
+/// Turns yt-dlp progress lines into one progress value for the whole job.
+final class DownloadTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private let kind: MediaKind
+    private let report: @Sendable (JobProgress) -> Void
+    private let downloadShare: Double
+    private var stream = 0
+    private var lastBytes: Double = 0
+    private var _file: URL?
+
+    init(kind: MediaKind, compatible: Bool, report: @escaping @Sendable (JobProgress) -> Void) {
+        self.kind = kind
+        self.report = report
+        downloadShare = (kind == .video && compatible) ? 0.85 : (kind == .audio ? 0.9 : 1.0)
+    }
+
+    var file: URL? { lock.lock(); defer { lock.unlock() }; return _file }
+
+    func feed(_ line: String) {
+        if line.hasPrefix("822F|") {
+            lock.lock(); _file = URL(fileURLWithPath: String(line.dropFirst(5))); lock.unlock()
+            return
+        }
+        guard line.hasPrefix("822P|") else { return }
+        let f = line.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+        guard f.count >= 7 else { return }
+        let done = Double(f[1]) ?? 0
+        let total = Double(f[2]) ?? Double(f[3]) ?? 0
+        let speed = Double(f[4])
+        let eta = Double(f[5])
+        let isAudio = f[6] == "none"
+
+        lock.lock()
+        // A new stream starts when the byte count drops (video first, then sound).
+        if done + 1 < lastBytes { stream += 1 }
+        lastBytes = done
+        let s = stream
+        lock.unlock()
+
+        let part = total > 0 ? min(done / total, 1) : 0
+        var p = JobProgress(speed: speed, eta: eta)
+        if kind == .audio {
+            p.step = .audio
+            p.fraction = downloadShare * part
+        } else if isAudio || s >= 1 {
+            p.step = .audio
+            p.fraction = downloadShare * (0.92 + 0.08 * part)
+        } else {
+            p.step = .video
+            p.fraction = downloadShare * 0.92 * part
+        }
+        report(p)
+    }
+}
+
+// MARK: - Probe and conversion
+
+struct ProbeInfo {
+    var vcodec = ""
+    var pixFmt = ""
+    var acodec = ""
+    var height = 0
+    var duration: Double = 0
+    var bitrate: Double = 0
+    var hasVideo: Bool { !vcodec.isEmpty }
+    var hasAudio: Bool { !acodec.isEmpty }
+}
+
+enum Probe {
+    static func read(_ file: URL) async -> ProbeInfo {
+        let r = await Runner().run(Tools.ffprobe, [
+            "-v", "error", "-show_entries",
+            "stream=codec_type,codec_name,pix_fmt,height:format=duration,bit_rate",
+            "-of", "json", file.path], keepStdout: true)
+        var info = ProbeInfo()
+        guard let obj = try? JSONSerialization.jsonObject(with: r.stdout) as? [String: Any] else { return info }
+        for s in obj["streams"] as? [[String: Any]] ?? [] {
+            let type = s["codec_type"] as? String
+            let name = s["codec_name"] as? String ?? ""
+            if type == "video", info.vcodec.isEmpty, name != "mjpeg", name != "png" {
+                info.vcodec = name
+                info.pixFmt = s["pix_fmt"] as? String ?? ""
+                info.height = s["height"] as? Int ?? 0
+            } else if type == "audio", info.acodec.isEmpty {
+                info.acodec = name
+            }
+        }
+        if let f = obj["format"] as? [String: Any] {
+            info.duration = Double(f["duration"] as? String ?? "") ?? 0
+            info.bitrate = Double(f["bit_rate"] as? String ?? "") ?? 0
+        }
+        return info
+    }
+}
+
+enum Convert {
+    /// Conversion attempts, best first: the Mac's hardware encoder, then a software fallback.
+    static func plans(for p: ProbeInfo, kind: MediaKind) -> [[String]] {
+        var audio: [String] = []
+        if p.hasAudio {
+            audio = (p.acodec == "aac") ? ["-c:a", "copy"] : ["-c:a", "aac", "-b:a", "256k"]
+        }
+        if kind == .audio {
+            return [["-vn", "-map", "0:a:0"] + audio]
+        }
+        let maps = ["-map", "0:v:0"] + (p.hasAudio ? ["-map", "0:a:0"] : [])
+        let tail = ["-movflags", "+faststart"]
+
+        if p.vcodec == "h264" {
+            return [maps + ["-c:v", "copy"] + audio + tail]
+        }
+        if p.vcodec == "hevc" {
+            return [maps + ["-c:v", "copy", "-tag:v", "hvc1"] + audio + tail]
+        }
+
+        // VP9 / AV1 (YouTube 1440p and 4K): re-encode with a generous bitrate.
+        let tenBit = p.pixFmt.contains("10")
+        let floor: Double = p.height >= 2000 ? 45e6 : p.height >= 1400 ? 24e6 : p.height >= 1000 ? 12e6
+                          : p.height >= 700 ? 6e6 : 3e6
+        let target = Int(max(floor, p.bitrate * 1.6))
+        let hw = ["-c:v", "hevc_videotoolbox", "-b:v", "\(target)", "-maxrate", "\(Int(Double(target) * 1.5))",
+                  "-bufsize", "\(target * 2)", "-tag:v", "hvc1", "-allow_sw", "1"]
+            + (tenBit ? ["-pix_fmt", "p010le", "-profile:v", "main10"] : ["-pix_fmt", "yuv420p"])
+        let sw = ["-c:v", "libx264", "-preset", "medium", "-crf", "16", "-pix_fmt", "yuv420p"]
+        return [maps + hw + audio + tail, maps + sw + audio + tail]
+    }
+
+    static func run(_ input: URL, to output: URL, args: [String], duration: Double,
+                    runner: Runner, progress: @escaping @Sendable (Double) -> Void) async -> Bool {
+        let parser = TimeParser(duration: duration, progress)
+        let r = await runner.run(Tools.ffmpeg,
+                                 ["-hide_banner", "-nostdin", "-y", "-i", input.path] + args + [output.path]) {
+            parser.feed($0)
+        }
+        return r.status == 0 && FileManager.default.fileExists(atPath: output.path)
+    }
+}
+
+final class TimeParser: @unchecked Sendable {
+    private let duration: Double
+    private let progress: @Sendable (Double) -> Void
+    private let rx = try! NSRegularExpression(pattern: #"time=(\d+):(\d+):(\d+(?:\.\d+)?)"#)
+
+    init(duration: Double, _ progress: @escaping @Sendable (Double) -> Void) {
+        self.duration = duration
+        self.progress = progress
+    }
+
+    func feed(_ line: String) {
+        guard duration > 0 else { return }
+        let ns = line as NSString
+        guard let m = rx.matches(in: line, range: NSRange(location: 0, length: ns.length)).last else { return }
+        let t = (Double(ns.substring(with: m.range(at: 1))) ?? 0) * 3600
+              + (Double(ns.substring(with: m.range(at: 2))) ?? 0) * 60
+              + (Double(ns.substring(with: m.range(at: 3))) ?? 0)
+        progress(min(max(t / duration, 0), 1))
+    }
+}
+
+// MARK: - Errors
+
+enum EngineError: Error, Equatable {
+    case cancelled
+    case notFound
+    case privateVideo
+    case botCheck
+    case unsupported
+    case network
+    case disk
+    case convert
+    case other(String)
+
+    var message: String {
+        switch self {
+        case .cancelled: return "Téléchargement annulé"
+        case .notFound: return "Cette vidéo est introuvable ou a été supprimée."
+        case .privateVideo: return "Cette vidéo est privée ou réservée à certains comptes."
+        case .botCheck: return "YouTube demande une vérification. Réessaie dans quelques minutes, ou clique sur « Vérifier les mises à jour »."
+        case .unsupported: return "Ce lien n'est pas reconnu. Copie l'adresse complète de la vidéo."
+        case .network: return "Pas de connexion internet ?"
+        case .disk: return "Impossible d'écrire le fichier. Vérifie l'espace disque et le dossier choisi."
+        case .convert: return "Le téléchargement a marché, mais la conversion a échoué. Désactive « Lisible partout » pour garder le fichier d'origine."
+        case .other(let s): return s
+        }
+    }
+
+    static func from(_ stderr: String) -> EngineError {
+        let t = stderr.lowercased()
+        if t.contains("sign in to confirm") || t.contains("not a bot") { return .botCheck }
+        if t.contains("private video") || t.contains("members-only") || t.contains("join this channel") { return .privateVideo }
+        if t.contains("video unavailable") || t.contains("http error 404") || t.contains("has been removed") { return .notFound }
+        if t.contains("unsupported url") || t.contains("is not a valid url") { return .unsupported }
+        if t.contains("getaddrinfo") || t.contains("timed out") || t.contains("network is unreachable")
+            || t.contains("nodename nor servname") { return .network }
+        if t.contains("no space left") || t.contains("permission denied") { return .disk }
+        let lines = stderr.split(separator: "\n").map(String.init)
+        if let e = lines.last(where: { $0.hasPrefix("ERROR:") }) {
+            return .other(String(e.dropFirst(6)).trimmingCharacters(in: .whitespaces))
+        }
+        return .other(lines.last ?? "Erreur inconnue")
+    }
+}
+
+// MARK: - Formatting
+
+enum Fmt {
+    static func quality(_ h: Int) -> String {
+        switch h {
+        case 4000...: return "\(h)p (8K)"
+        case 2000...: return "\(h)p (4K)"
+        case 1400...: return "\(h)p (2K)"
+        case 1000...: return "\(h)p (Full HD)"
+        case 700...: return "\(h)p (HD)"
+        default: return "\(h)p"
+        }
+    }
+
+    static func duration(_ s: Double) -> String {
+        let t = Int(s.rounded())
+        let h = t / 3600, m = (t % 3600) / 60, sec = t % 60
+        return h > 0 ? String(format: "%d:%02d:%02d", h, m, sec) : String(format: "%d:%02d", m, sec)
+    }
+
+    static func speed(_ bps: Double?) -> String? {
+        guard let b = bps, b > 0 else { return nil }
+        let mo = b / 1_000_000
+        let f = NumberFormatter()
+        f.locale = Locale(identifier: "fr_FR")
+        f.maximumFractionDigits = mo < 10 ? 1 : 0
+        f.minimumFractionDigits = 0
+        return (f.string(from: NSNumber(value: mo)) ?? "\(mo)") + " Mo/s"
+    }
+
+    static func eta(_ s: Double?) -> String? {
+        guard let s, s > 0 else { return nil }
+        if s < 60 { return "reste moins d'une minute" }
+        let m = Int((s / 60).rounded())
+        if m < 60 { return "reste environ \(m) min" }
+        return "reste environ \(m / 60) h \(String(format: "%02d", m % 60))"
+    }
+}

@@ -1,0 +1,132 @@
+name: Build 822.YT
+
+on:
+  push:
+    branches: [main, verif]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download the engines (yt-dlp, deno, ffmpeg, ffprobe)
+        run: |
+          set -e
+          mkdir -p build dl
+          curl -fsSL -o build/yt-dlp "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos"
+          chmod +x build/yt-dlp
+          for A in aarch64:arm64 x86_64:x86_64; do
+            SRC=${A%%:*}; DST=${A##*:}
+            curl -fsSL -o dl/deno-$DST.zip "https://github.com/denoland/deno/releases/latest/download/deno-$SRC-apple-darwin.zip"
+            rm -rf dl/deno-$DST && unzip -q dl/deno-$DST.zip -d dl/deno-$DST
+            cp dl/deno-$DST/deno build/deno-$DST
+          done
+          for ARCH in arm64 amd64; do
+            OUT=$([ $ARCH = amd64 ] && echo x86_64 || echo arm64)
+            for T in ffmpeg ffprobe; do
+              curl -fsSL -o dl/$T-$ARCH.zip "https://ffmpeg.martin-riedl.de/redirect/latest/macos/$ARCH/release/$T.zip"
+              rm -rf dl/$T-$ARCH && mkdir dl/$T-$ARCH && unzip -q dl/$T-$ARCH.zip -d dl/$T-$ARCH
+              cp dl/$T-$ARCH/$T build/$T-$OUT
+            done
+          done
+          chmod +x build/*
+          echo "yt-dlp: $(build/yt-dlp --version)"; lipo -info build/yt-dlp
+          echo "deno: $(build/deno-arm64 --version | head -1)"
+          build/ffmpeg-arm64 -hide_banner -version | head -1
+          build/ffmpeg-arm64 -hide_banner -encoders | grep -E "hevc_videotoolbox|libx264| aac "
+
+      - name: Build app
+        run: |
+          chmod +x build.sh
+          VERSION="1.0.${{ github.run_number }}" ./build.sh
+
+      - name: Self-test with the real engine (check branch only)
+        if: github.ref == 'refs/heads/verif'
+        run: |
+          set +e
+          APP="build/822.YT.app"; BIN="$APP/Contents/MacOS/822.YT"; R="$APP/Contents/Resources"
+          LOG="$PWD/selftest.txt"; : > "$LOG"
+          log() { echo "$@" | tee -a "$LOG"; }
+          runt() { # runt SECONDS cmd...
+            local s=$1; shift
+            "$@" >> "$LOG" 2>&1 & local p=$!
+            for i in $(seq 1 $s); do kill -0 $p 2>/dev/null || break; sleep 1; done
+            if kill -0 $p 2>/dev/null; then kill $p; log "TIMEOUT after ${s}s"; fi
+            wait $p; log "exit=$?"
+          }
+          log "== versions"
+          "$R/yt-dlp" --version >> "$LOG"; "$R/deno" --version | head -1 >> "$LOG"; lipo -info "$R/deno" >> "$LOG"
+          log "== yt-dlp accepts the app's options"
+          runt 60 "$R/yt-dlp" --no-playlist --ignore-config --ffmpeg-location "$R" --js-runtimes "deno:$R/deno" --remote-components ejs:github --version
+          log "== yt-dlp debug header (JS runtime / ejs)"
+          runt 120 "$R/yt-dlp" -v --js-runtimes "deno:$R/deno" --remote-components ejs:github --ignore-config -s "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+
+          log "== local test file: 1440p VP9 + Opus, served over http"
+          mkdir -p srv out
+          "$R/ffmpeg" -hide_banner -v error -f lavfi -i testsrc2=size=2560x1440:rate=30:duration=8 -f lavfi -i sine=frequency=440:duration=8 \
+            -c:v libvpx-vp9 -b:v 4M -deadline realtime -cpu-used 8 -c:a libopus -b:a 128k srv/test.webm || \
+          "$R/ffmpeg" -hide_banner -v error -f lavfi -i testsrc2=size=2560x1440:rate=30:duration=8 -f lavfi -i sine=frequency=440:duration=8 \
+            -c:v libsvtav1 -preset 12 -c:a libopus -b:a 128k srv/test.webm
+          ls -la srv >> "$LOG"
+          (cd srv && python3 -m http.server 8765 --bind 127.0.0.1 >/dev/null 2>&1 &)
+          sleep 2
+          log "-- mode video (compatible)"; runt 400 "$BIN" --selftest http://127.0.0.1:8765/test.webm "$PWD/out" video
+          log "-- mode raw";                runt 200 "$BIN" --selftest http://127.0.0.1:8765/test.webm "$PWD/out" raw
+          log "-- mode audio";              runt 200 "$BIN" --selftest http://127.0.0.1:8765/test.webm "$PWD/out" audio
+          ls -la out >> "$LOG"
+
+          log "== YouTube (may be blocked on GitHub servers)"
+          log "-- analyse"; runt 180 "$BIN" --selftest "https://www.youtube.com/watch?v=jNQXAC9IVRw" "$PWD/out" analyse
+          log "-- small download"; runt 300 "$BIN" --selftest "https://www.youtube.com/watch?v=jNQXAC9IVRw" "$PWD/out" small
+          ls -la out >> "$LOG"
+          exit 0
+
+      - name: Screenshots of every screen (check branch only)
+        if: github.ref == 'refs/heads/verif'
+        run: |
+          BIN="build/822.YT.app/Contents/MacOS/822.YT"
+          "$BIN" --snapshot "$PWD/snapshots" &
+          PID=$!
+          for i in $(seq 1 120); do kill -0 $PID 2>/dev/null || break; sleep 1; done
+          kill $PID 2>/dev/null || true
+          ls -la snapshots
+
+      - name: Store screenshots and test log for review (check branch only)
+        if: github.ref == 'refs/heads/verif'
+        run: |
+          mkdir -p /tmp/caps && cp snapshots/*.png selftest.txt /tmp/caps/
+          git config user.name "github-actions" && git config user.email "actions@github.com"
+          git checkout --orphan captures && git rm -rfq . && rm -rf build dl snapshots srv out
+          cp /tmp/caps/* . && git add *.png selftest.txt && git commit -qm "captures"
+          git push -f origin captures
+
+      - name: Publish download (release "latest")
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest build/822.YT.zip \
+            --title "822.YT (dernière version)" \
+            --notes "Télécharge 822.YT.zip, décompresse-le et glisse 822.YT dans Applications."
+
+      - name: Keep only this version (remove check branches and older builds)
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          for b in verif captures; do git push origin --delete "$b" 2>/dev/null || true; done
+          for id in $(gh api "repos/$REPO/actions/runs?per_page=100" --jq '.workflow_runs[].id'); do
+            [ "$id" = "${{ github.run_id }}" ] || gh api -X DELETE "repos/$REPO/actions/runs/$id" || true
+          done

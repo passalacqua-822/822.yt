@@ -1,0 +1,328 @@
+import SwiftUI
+import AppKit
+
+struct ContentView: View {
+    @EnvironmentObject var d: Downloader
+    @FocusState private var linkFocused: Bool
+
+    static let size = CGSize(width: 560, height: 640)
+
+    var body: some View {
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 16) {
+                linkRow
+                videoCard
+                options
+                Spacer(minLength: 0)
+                statusArea
+            }
+            .padding(20)
+            .background(alignment: .bottomTrailing) { crow }
+            Divider()
+            footer
+        }
+        .frame(width: Self.size.width, height: Self.size.height)
+        .onAppear { d.pasteIfUseful() }
+    }
+
+    // MARK: Link
+
+    private var linkRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                TextField("Colle ici le lien de la vidéo", text: $d.link)
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.large)
+                    .focused($linkFocused)
+                    .onSubmit { d.analyse() }
+                    .onChange(of: d.link) { _ in d.linkChanged() }
+                    .disabled(d.phase == .downloading)
+                if d.phase == .analysing {
+                    Button("Annuler") { d.cancel() }.controlSize(.large)
+                } else {
+                    Button("Analyser") { d.analyse() }
+                        .controlSize(.large)
+                        .keyboardShortcut(d.phase == .empty ? KeyboardShortcut.defaultAction : KeyboardShortcut("a", modifiers: [.command, .shift]))
+                        .disabled(d.link.trimmingCharacters(in: .whitespaces).isEmpty || d.phase == .downloading)
+                }
+            }
+            if let e = d.analyseError {
+                Label(e, systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                    .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    // MARK: Video
+
+    private var videoCard: some View {
+        HStack(alignment: .center, spacing: 14) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.15))
+                if let img = d.thumbnail {
+                    Image(nsImage: img).resizable().aspectRatio(contentMode: .fill)
+                } else if d.phase == .analysing {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: d.info == nil ? "play.rectangle" : "photo")
+                        .font(.system(size: 26)).foregroundStyle(.secondary)
+                }
+            }
+            .frame(width: 160, height: 90)
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+
+            VStack(alignment: .leading, spacing: 6) {
+                if let info = d.info {
+                    Text(info.title)
+                        .font(.headline)
+                        .lineLimit(2)
+                        .help(info.title)
+                    Text(videoDetails(info)).foregroundStyle(.secondary)
+                } else if d.phase == .analysing {
+                    Text("Analyse de la vidéo…").font(.headline)
+                    Text("Recherche des qualités disponibles").foregroundStyle(.secondary)
+                } else {
+                    Text("Aucune vidéo").font(.headline).foregroundStyle(.secondary)
+                    Text("Colle un lien YouTube puis clique sur « Analyser »")
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color.secondary.opacity(0.07)))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.secondary.opacity(0.18)))
+    }
+
+    private func videoDetails(_ info: VideoInfo) -> String {
+        var parts: [String] = []
+        if info.duration > 0 { parts.append(Fmt.duration(info.duration)) }
+        if let h = info.heights.first { parts.append("jusqu'à " + Fmt.quality(h)) }
+        if info.isLive { parts.append("en direct") }
+        return parts.joined(separator: " · ")
+    }
+
+    // MARK: Options
+
+    private var optionsDisabled: Bool { d.phase == .downloading || d.phase == .analysing }
+
+    private var options: some View {
+        Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 14) {
+            GridRow {
+                label("Format")
+                Picker("", selection: $d.kind) {
+                    ForEach(MediaKind.allCases) { k in
+                        Text(k == .video ? "Vidéo .MP4" : "Son seul .M4A").tag(k)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .modifier(NoFocusRing())
+                .frame(width: 260)
+            }
+            GridRow {
+                label("Qualité")
+                Picker("", selection: $d.quality) {
+                    ForEach(d.qualityChoices, id: \.self) { q in Text(d.label(q)).tag(q) }
+                }
+                .labelsHidden()
+                .frame(width: 260)
+                .disabled(d.kind == .audio || d.info == nil)
+            }
+            GridRow {
+                label("Compatibilité")
+                VStack(alignment: .leading, spacing: 3) {
+                    Toggle(isOn: $d.compatible) { Text("Lisible partout (QuickTime, Premiere)") }
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .disabled(d.kind == .audio)
+                        .help("Activé : MP4 en H.264 ou HEVC, qui s'ouvre partout. Les vidéos 2K et 4K sont reconverties avec la puce du Mac.\nDésactivé : fichier YouTube tel quel (.mkv, VP9 ou AV1), sans reconversion.")
+                    Text(d.kind == .audio ? "Son en AAC, lisible partout"
+                         : d.compatible ? "MP4 compatible, reconverti si besoin"
+                         : "Fichier YouTube brut (.mkv), sans reconversion")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            GridRow {
+                label("Enregistrer dans")
+                HStack(spacing: 8) {
+                    Image(systemName: "folder").foregroundStyle(.secondary)
+                    Text(d.destinationLabel)
+                        .lineLimit(1).truncationMode(.middle)
+                        .help(d.destination.path)
+                    Button("Changer…") { chooseDestination() }
+                    if !d.isDefaultDestination {
+                        Button("Bureau") { d.resetDestination() }.help("Revenir au Bureau")
+                    }
+                }
+                .disabled(d.phase == .downloading)
+            }
+        }
+        .disabled(optionsDisabled)
+    }
+
+    private func label(_ s: String) -> some View {
+        Text(s).foregroundStyle(.secondary).gridColumnAlignment(.trailing)
+    }
+
+    // MARK: Status
+
+    @ViewBuilder private var statusArea: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            switch d.phase {
+            case .downloading:
+                downloadingView
+            case .finished(let file):
+                finishedView(file)
+            case .failed(let message):
+                failedView(message)
+            default:
+                Button { d.download() } label: {
+                    Text("Télécharger").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .keyboardShortcut(d.phase == .ready ? KeyboardShortcut.defaultAction : KeyboardShortcut("d", modifiers: [.command]))
+                .disabled(d.phase != .ready)
+            }
+        }
+        .frame(height: 110, alignment: .bottom)
+    }
+
+    private var downloadingView: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(stepText).font(.headline)
+                Spacer()
+                Text("\(Int((d.progress.fraction * 100).rounded())) %").monospacedDigit().foregroundStyle(.secondary)
+            }
+            ProgressView(value: d.progress.fraction)
+            HStack {
+                Text(detailText).font(.callout).foregroundStyle(.secondary).monospacedDigit()
+                Spacer()
+                Button("Annuler") { d.cancel() }
+            }
+        }
+    }
+
+    private var stepText: String {
+        switch d.progress.step {
+        case .video: return "Téléchargement de l'image…"
+        case .audio: return "Téléchargement du son…"
+        case .convert: return d.kind == .audio ? "Préparation du fichier…" : "Conversion pour QuickTime et Premiere…"
+        }
+    }
+
+    private var detailText: String {
+        if d.progress.step == .convert { return "Avec la puce du Mac, laisse l'app ouverte" }
+        let parts = [Fmt.speed(d.progress.speed), Fmt.eta(d.progress.eta)].compactMap { $0 }
+        return parts.isEmpty ? "Connexion…" : parts.joined(separator: " · ")
+    }
+
+    private func finishedView(_ file: URL) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Image(systemName: "checkmark.circle.fill").font(.system(size: 26)).foregroundStyle(.green)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Terminé").font(.headline)
+                    Text(file.lastPathComponent).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                }
+            }
+            HStack {
+                Button("Afficher dans le Finder") { NSWorkspace.shared.activateFileViewerSelecting([file]) }
+                    .keyboardShortcut(.defaultAction)
+                Button("Ouvrir") { NSWorkspace.shared.open(file) }
+                Spacer()
+                Button("Télécharger à nouveau") { d.download() }
+            }
+            .controlSize(.large)
+        }
+    }
+
+    private func failedView(_ message: String) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 22)).foregroundStyle(.orange)
+                Text(message).fixedSize(horizontal: false, vertical: true).lineLimit(3)
+            }
+            HStack {
+                Spacer()
+                Button("Réessayer") { d.download() }.controlSize(.large).keyboardShortcut(.defaultAction)
+            }
+        }
+    }
+
+    // MARK: Footer
+
+    private var footer: some View {
+        HStack(spacing: 8) {
+            switch d.engine {
+            case .checking:
+                ProgressView().controlSize(.mini)
+                Text("Vérification du moteur de téléchargement…")
+            case .ready(let v):
+                Image(systemName: "checkmark.seal").foregroundStyle(.secondary)
+                Text("Moteur à jour (\(v))")
+            case .updated(let v):
+                Image(systemName: "arrow.down.circle").foregroundStyle(.green)
+                Text("Moteur mis à jour (\(v))")
+            case .offline(let v):
+                Image(systemName: "wifi.slash").foregroundStyle(.secondary)
+                Text(v.map { "Mise à jour impossible, version \($0)" } ?? "Mise à jour impossible")
+            case .missing:
+                Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
+                Text("Moteur introuvable, réinstalle l'app")
+            }
+            Spacer()
+            Button("Vérifier les mises à jour") { Task { await d.prepareEngine() } }
+                .buttonStyle(.link)
+                .disabled(d.engine == .checking || d.isBusy)
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 9)
+    }
+
+    // MARK: Crow
+
+    private static let crowImage: NSImage? = Bundle.main.url(forResource: "crow", withExtension: "png")
+        .flatMap { NSImage(contentsOf: $0) }
+
+    @ViewBuilder private var crow: some View {
+        if let img = Self.crowImage {
+            Image(nsImage: img)
+                .renderingMode(.template)
+                .resizable()
+                .interpolation(.high)
+                .aspectRatio(contentMode: .fit)
+                .frame(height: 300)
+                .foregroundStyle(Color.primary.opacity(0.06))
+                .offset(x: 40, y: 10)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+    }
+
+    @MainActor private func chooseDestination() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Choisir"
+        panel.message = "Où enregistrer les vidéos ?"
+        panel.directoryURL = d.destination
+        if panel.runModal() == .OK, let url = panel.url { d.setDestination(url) }
+    }
+}
+
+/// Hides the blue keyboard-focus ring around segmented controls (macOS 14+).
+struct NoFocusRing: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(macOS 14.0, *) { content.focusEffectDisabled() } else { content }
+    }
+}
