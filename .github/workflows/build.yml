@@ -67,7 +67,7 @@ jobs:
           log "== versions"
           "$R/yt-dlp" --version >> "$LOG"; "$R/deno" --version | head -1 >> "$LOG"; lipo -info "$R/deno" >> "$LOG"
           log "== yt-dlp accepts the app's options"
-          runt 60 "$R/yt-dlp" --no-playlist --ignore-config --ffmpeg-location "$R" --js-runtimes "deno:$R/deno" --remote-components ejs:github --version
+          runt 60 "$R/yt-dlp" --no-playlist --ignore-config --ffmpeg-location "$R" --js-runtimes "deno:$R/deno" --remote-components ejs:github -N 8 --http-chunk-size 10M --throttled-rate 300K --retries 20 --fragment-retries 20 --progress-delta 0.5 --version
           log "== yt-dlp debug header (JS runtime / ejs)"
           runt 120 "$R/yt-dlp" -v --js-runtimes "deno:$R/deno" --remote-components ejs:github --ignore-config -s "https://www.youtube.com/watch?v=jNQXAC9IVRw"
 
@@ -78,9 +78,31 @@ jobs:
           "$R/ffmpeg" -hide_banner -v error -f lavfi -i testsrc2=size=2560x1440:rate=30:duration=8 -f lavfi -i sine=frequency=440:duration=8 \
             -c:v libsvtav1 -preset 12 -c:a libopus -b:a 128k srv/test.webm
           ls -la srv >> "$LOG"
-          (cd srv && python3 -m http.server 8765 --bind 127.0.0.1 >/dev/null 2>&1 &)
+          cat > rangeserver.py <<'PY'
+          # Static server with HTTP Range support (like YouTube's servers), for the chunked download test.
+          import os, re, sys, http.server
+          class H(http.server.SimpleHTTPRequestHandler):
+              def send_head(self):
+                  path = self.translate_path(self.path)
+                  if not os.path.isfile(path): return super().send_head()
+                  size = os.path.getsize(path); rng = self.headers.get("Range")
+                  m = re.match(r"bytes=(\d+)-(\d*)", rng or "")
+                  f = open(path, "rb")
+                  if not m:
+                      self.send_response(200); self.send_header("Content-Length", str(size))
+                      self.send_header("Accept-Ranges", "bytes"); self.send_header("Content-Type", "video/webm"); self.end_headers(); return f
+                  a = int(m.group(1)); b = int(m.group(2)) if m.group(2) else size - 1; b = min(b, size - 1)
+                  self.send_response(206); self.send_header("Content-Range", f"bytes {a}-{b}/{size}")
+                  self.send_header("Content-Length", str(b - a + 1)); self.send_header("Accept-Ranges", "bytes")
+                  self.send_header("Content-Type", "video/webm"); self.end_headers()
+                  f.seek(a); data = f.read(b - a + 1); f.close()
+                  import io; return io.BytesIO(data)
+          os.chdir(sys.argv[1]); http.server.ThreadingHTTPServer(("127.0.0.1", 8765), H).serve_forever()
+          PY
+          (python3 rangeserver.py "$PWD/srv" >/dev/null 2>&1 &)
           sleep 2
           log "-- mode video (compatible)"; runt 400 "$BIN" --selftest http://127.0.0.1:8765/test.webm "$PWD/out" video
+          log "-- journal of that download"; head -c 6000 "$HOME/Library/Logs/822.YT/dernier-telechargement.log" >> "$LOG"
           log "-- mode raw";                runt 200 "$BIN" --selftest http://127.0.0.1:8765/test.webm "$PWD/out" raw
           log "-- mode audio";              runt 200 "$BIN" --selftest http://127.0.0.1:8765/test.webm "$PWD/out" audio
           ls -la out >> "$LOG"
@@ -106,7 +128,7 @@ jobs:
         run: |
           mkdir -p /tmp/caps && cp snapshots/*.png selftest.txt /tmp/caps/
           git config user.name "github-actions" && git config user.email "actions@github.com"
-          git checkout --orphan captures && git rm -rfq . && rm -rf build dl snapshots srv out
+          git checkout --orphan captures && git rm -rfq . && rm -rf build dl snapshots srv out rangeserver.py
           cp /tmp/caps/* . && git add *.png selftest.txt && git commit -qm "captures"
           git push -f origin captures
 

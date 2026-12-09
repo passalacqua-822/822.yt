@@ -274,7 +274,7 @@ enum SelfTest {
             switch res {
             case .success(let f):
                 let probe = await Probe.read(f)
-                say("RESULT \(f.lastPathComponent) video=\(probe.vcodec) audio=\(probe.acodec) height=\(probe.height) duration=\(probe.duration)")
+                say("RESULT \(f.lastPathComponent) video=\(probe.vcodec) pix=\(probe.pixFmt) audio=\(probe.acodec) height=\(probe.height) duration=\(probe.duration)")
                 return 0
             case .failure(let e):
                 say("DOWNLOAD FAILED: \(e.message)")

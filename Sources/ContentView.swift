@@ -282,6 +282,17 @@ struct ContentView: View {
                 Text("Moteur introuvable, réinstalle l'app")
             }
             Spacer()
+            Button("Journal") {
+                let f = Tools.logFile
+                if FileManager.default.fileExists(atPath: f.path) {
+                    NSWorkspace.shared.activateFileViewerSelecting([f])
+                } else {
+                    NSWorkspace.shared.open(f.deletingLastPathComponent().deletingLastPathComponent())
+                }
+            }
+            .buttonStyle(.link)
+            .help("Montre le journal du dernier téléchargement, à envoyer en cas de problème")
+            Text("·")
             Button("Vérifier les mises à jour") { Task { await d.prepareEngine() } }
                 .buttonStyle(.link)
                 .disabled(d.engine == .checking || d.isBusy)

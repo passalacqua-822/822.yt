@@ -24,6 +24,18 @@ enum Tools {
         return base.appendingPathComponent("822.YT", isDirectory: true)
     }
 
+    /// Log of the last download, to understand a slow or failed download.
+    static var logFile: URL {
+        let base = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser
+        return base.appendingPathComponent("Logs/822.YT/dernier-telechargement.log")
+    }
+
+    /// Files copied out of the app keep the "downloaded from the internet" flag; remove it.
+    static func clearQuarantine(_ url: URL) {
+        _ = removexattr(url.path, "com.apple.quarantine", 0)
+    }
+
     static var bundledVersion: String {
         Bundle.main.object(forInfoDictionaryKey: "YTDLPVersion") as? String ?? ""
     }
@@ -34,6 +46,49 @@ enum Tools {
          "--ffmpeg-location", resources.path,
          "--js-runtimes", "deno:\(deno.path)",
          "--remote-components", "ejs:github"]
+    }
+
+    /// Download options that only change how fast the file arrives, never which file:
+    /// 8 parallel pieces for fragmented streams, 10 MB chunks to get around YouTube's throttling,
+    /// and a fresh address from YouTube if the speed falls under 300 KB/s.
+    static var speedArgs: [String] {
+        ["-N", "8", "--http-chunk-size", "10M", "--throttled-rate", "300K",
+         "--retries", "20", "--fragment-retries", "20", "--progress-delta", "0.5"]
+    }
+}
+
+/// Writes what yt-dlp and ffmpeg say during a download (progress lines thinned out).
+final class JobLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handle: FileHandle?
+    private var progressLines = 0
+
+    init(title: String, url: String) {
+        let fm = FileManager.default
+        let f = Tools.logFile
+        try? fm.createDirectory(at: f.deletingLastPathComponent(), withIntermediateDirectories: true)
+        fm.createFile(atPath: f.path, contents: nil)
+        handle = try? FileHandle(forWritingTo: f)
+        let v = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+        write("822.YT \(v) — \(Date())\n\(title)\n\(url)\n")
+    }
+
+    func line(_ s: String) {
+        if s.hasPrefix("822P|") || s.hasPrefix("frame=") || s.contains(" time=") {
+            lock.lock(); progressLines += 1; let n = progressLines; lock.unlock()
+            if n % 20 != 1 { return }
+        }
+        write(s)
+    }
+
+    func write(_ s: String) {
+        lock.lock(); defer { lock.unlock() }
+        handle?.write((s + "\n").data(using: .utf8) ?? Data())
+    }
+
+    func close() {
+        lock.lock(); defer { lock.unlock() }
+        try? handle?.close(); handle = nil
     }
 }
 
@@ -225,8 +280,10 @@ enum Engine {
             try? fm.removeItem(at: Tools.ytdlp)
             try? fm.copyItem(at: Tools.bundledYTDLP, to: Tools.ytdlp)
             _ = chmod(Tools.ytdlp.path, 0o755)
+            Tools.clearQuarantine(Tools.ytdlp)
             installed = await version()
         }
+        Tools.clearQuarantine(Tools.ytdlp)
         guard installed != nil else { return (nil, false, false) }
 
         let r = await Runner().run(Tools.ytdlp, ["-U"])
@@ -295,25 +352,33 @@ enum Engine {
         try? fm.createDirectory(at: job, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: job) }
 
-        var args = Tools.commonArgs
+        var args = Tools.commonArgs + Tools.speedArgs + ["-v"]
         let cap: String = { if case .height(let h) = quality { return ":\(h)" } else { return "" } }()
         switch kind {
         case .video:
-            args += ["-f", "bv*+ba/b"]
-            args += ["-S", compatible ? "res\(cap),fps,+hdr,+codec:avc:m4a" : "res\(cap),fps"]
-            args += ["--merge-output-format", "mkv"]
+            // Always the best YouTube stream (resolution, frame rate, then the best codec);
+            // SDR preferred over HDR so colours stay right in Premiere and QuickTime.
+            // "Lisible partout" converts this same file afterwards.
+            args += ["-f", "bv*+ba/b", "-S", "res\(cap),fps,+hdr", "--merge-output-format", "mkv"]
         case .audio:
-            args += ["-f", "ba[ext=m4a]/ba/b"]
+            args += ["-f", "ba/b", "-S", "acodec,abr"]
         }
         args += ["-P", job.path, "-o", "media.%(ext)s",
                  "--newline", "--progress",
                  "--progress-template",
-                 "download:822P|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(info.vcodec)s",
+                 "download:822P|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(info.vcodec)s|%(progress.fragment_index)s|%(progress.fragment_count)s",
                  "--print", "after_move:822F|%(filepath)s",
                  "--", info.url]
 
+        let log = JobLog(title: info.title, url: info.url)
+        defer { log.close() }
+        log.write("yt-dlp " + args.joined(separator: " "))
         let tracker = DownloadTracker(kind: kind, compatible: compatible, report: progress)
-        let r = await runner.run(Tools.ytdlp, args) { line in tracker.feed(line) }
+        let r = await runner.run(Tools.ytdlp, args) { line in
+            tracker.feed(line)
+            log.line(line)
+        }
+        log.write("yt-dlp exit \(r.status)")
         if runner.isCancelled { return .failure(.cancelled) }
         guard r.status == 0, let file = tracker.file ?? firstMedia(in: job) else {
             return .failure(EngineError.from(r.stderr))
@@ -333,7 +398,7 @@ enum Engine {
         let dest = uniqueURL(folder, name, kind == .audio ? "m4a" : "mp4")
         let probe = await Probe.read(file)
         let duration = probe.duration > 0 ? probe.duration : info.duration
-        let base = kind == .audio ? 0.0 : 0.85
+        let base = kind == .audio ? 0.9 : 0.7
         let report: @Sendable (Double) -> Void = { p in
             progress(JobProgress(step: .convert, fraction: base + (1 - base) * p))
         }
@@ -341,7 +406,9 @@ enum Engine {
         var ok = false
         for plan in Convert.plans(for: probe, kind: kind) {
             if runner.isCancelled { break }
-            ok = await Convert.run(file, to: dest, args: plan, duration: duration, runner: runner, progress: report)
+            log.write("ffmpeg " + plan.joined(separator: " "))
+            ok = await Convert.run(file, to: dest, args: plan, duration: duration, runner: runner, log: log, progress: report)
+            log.write("ffmpeg ok=\(ok)")
             if ok { break }
             try? fm.removeItem(at: dest)
         }
@@ -392,7 +459,7 @@ final class DownloadTracker: @unchecked Sendable {
     init(kind: MediaKind, compatible: Bool, report: @escaping @Sendable (JobProgress) -> Void) {
         self.kind = kind
         self.report = report
-        downloadShare = (kind == .video && compatible) ? 0.85 : (kind == .audio ? 0.9 : 1.0)
+        downloadShare = (kind == .video && compatible) ? 0.7 : (kind == .audio ? 0.9 : 1.0)
     }
 
     var file: URL? { lock.lock(); defer { lock.unlock() }; return _file }
@@ -410,6 +477,8 @@ final class DownloadTracker: @unchecked Sendable {
         let speed = Double(f[4])
         let eta = Double(f[5])
         let isAudio = f[6] == "none"
+        let fragIndex = f.count > 7 ? Double(f[7]) : nil
+        let fragCount = f.count > 8 ? Double(f[8]) : nil
 
         lock.lock()
         // A new stream starts when the byte count drops (video first, then sound).
@@ -418,7 +487,9 @@ final class DownloadTracker: @unchecked Sendable {
         let s = stream
         lock.unlock()
 
-        let part = total > 0 ? min(done / total, 1) : 0
+        // Fragmented streams: the count of pieces is exact, the byte total is only an estimate.
+        var part = total > 0 ? min(done / total, 1) : 0
+        if let i = fragIndex, let c = fragCount, c > 0 { part = min(i / c, 1) }
         var p = JobProgress(speed: speed, eta: eta)
         if kind == .audio {
             p.step = .audio
@@ -479,7 +550,7 @@ enum Convert {
     static func plans(for p: ProbeInfo, kind: MediaKind) -> [[String]] {
         var audio: [String] = []
         if p.hasAudio {
-            audio = (p.acodec == "aac") ? ["-c:a", "copy"] : ["-c:a", "aac", "-b:a", "256k"]
+            audio = (p.acodec == "aac") ? ["-c:a", "copy"] : ["-c:a", "aac", "-b:a", "320k"]
         }
         if kind == .audio {
             return [["-vn", "-map", "0:a:0"] + audio]
@@ -494,24 +565,25 @@ enum Convert {
             return [maps + ["-c:v", "copy", "-tag:v", "hvc1"] + audio + tail]
         }
 
-        // VP9 / AV1 (YouTube 1440p and 4K): re-encode with a generous bitrate.
-        let tenBit = p.pixFmt.contains("10")
-        let floor: Double = p.height >= 2000 ? 45e6 : p.height >= 1400 ? 24e6 : p.height >= 1000 ? 12e6
-                          : p.height >= 700 ? 6e6 : 3e6
-        let target = Int(max(floor, p.bitrate * 1.6))
-        let hw = ["-c:v", "hevc_videotoolbox", "-b:v", "\(target)", "-maxrate", "\(Int(Double(target) * 1.5))",
-                  "-bufsize", "\(target * 2)", "-tag:v", "hvc1", "-allow_sw", "1"]
-            + (tenBit ? ["-pix_fmt", "p010le", "-profile:v", "main10"] : ["-pix_fmt", "yuv420p"])
+        // VP9 / AV1 (YouTube's best streams): re-encode to 10-bit HEVC with the Mac's encoder,
+        // "quality first", at about twice the source bitrate so the result is visually identical.
+        let floor: Double = p.height >= 2000 ? 50e6 : p.height >= 1400 ? 30e6 : p.height >= 1000 ? 16e6
+                          : p.height >= 700 ? 8e6 : 4e6
+        let target = Int(max(floor, p.bitrate * 2))
+        let hw = ["-c:v", "hevc_videotoolbox", "-prio_speed", "0",
+                  "-b:v", "\(target)", "-maxrate", "\(Int(Double(target) * 1.5))", "-bufsize", "\(target * 2)",
+                  "-pix_fmt", "p010le", "-profile:v", "main10", "-tag:v", "hvc1", "-allow_sw", "1"]
         let sw = ["-c:v", "libx264", "-preset", "medium", "-crf", "16", "-pix_fmt", "yuv420p"]
         return [maps + hw + audio + tail, maps + sw + audio + tail]
     }
 
     static func run(_ input: URL, to output: URL, args: [String], duration: Double,
-                    runner: Runner, progress: @escaping @Sendable (Double) -> Void) async -> Bool {
+                    runner: Runner, log: JobLog? = nil, progress: @escaping @Sendable (Double) -> Void) async -> Bool {
         let parser = TimeParser(duration: duration, progress)
         let r = await runner.run(Tools.ffmpeg,
                                  ["-hide_banner", "-nostdin", "-y", "-i", input.path] + args + [output.path]) {
             parser.feed($0)
+            log?.line($0)
         }
         return r.status == 0 && FileManager.default.fileExists(atPath: output.path)
     }
@@ -604,6 +676,7 @@ enum Fmt {
 
     static func speed(_ bps: Double?) -> String? {
         guard let b = bps, b > 0 else { return nil }
+        if b < 1_000_000 { return "\(Int((b / 1000).rounded())) Ko/s" }
         let mo = b / 1_000_000
         let f = NumberFormatter()
         f.locale = Locale(identifier: "fr_FR")
