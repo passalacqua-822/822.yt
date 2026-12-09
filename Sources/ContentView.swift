@@ -17,7 +17,8 @@ struct ContentView: View {
                 statusArea
             }
             .padding(20)
-            .background(alignment: .bottomTrailing) { crow }
+            .background(alignment: .topLeading) { crow }
+            .clipped()
             Divider()
             footer
         }
@@ -142,7 +143,7 @@ struct ContentView: View {
                         .help("Activé : MP4 en H.264 ou HEVC, qui s'ouvre partout. Les vidéos 2K et 4K sont reconverties avec la puce du Mac.\nDésactivé : fichier YouTube tel quel (.mkv, VP9 ou AV1), sans reconversion.")
                     Text(d.kind == .audio ? "Son en AAC, lisible partout"
                          : d.compatible ? "MP4 compatible, reconverti si besoin"
-                         : "Fichier YouTube brut (.mkv), sans reconversion")
+                         : "Fichier YouTube brut, sans reconversion")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -190,6 +191,10 @@ struct ContentView: View {
             }
         }
         .frame(height: 110, alignment: .bottom)
+        .compositingGroup()
+        .shadow(color: Color(nsColor: .windowBackgroundColor), radius: 1)
+        .shadow(color: Color(nsColor: .windowBackgroundColor), radius: 3)
+        .shadow(color: Color(nsColor: .windowBackgroundColor), radius: 6)
     }
 
     private var downloadingView: some View {
@@ -292,20 +297,30 @@ struct ContentView: View {
     private static let crowImage: NSImage? = Bundle.main.url(forResource: "crow", withExtension: "png")
         .flatMap { NSImage(contentsOf: $0) }
 
+    // The 822 crow, placed as on Lucas's mockup: white lines in dark mode, black in light mode,
+    // head and "822" under the options, body cropped by the bottom of the panel.
+    // Measured on the mockup: crow width = 1.26 x panel width, origin (-0.36, +0.575) x panel width.
     @ViewBuilder private var crow: some View {
         if let img = Self.crowImage {
-            Image(nsImage: img)
-                .renderingMode(.template)
-                .resizable()
-                .interpolation(.high)
-                .aspectRatio(contentMode: .fit)
-                .frame(height: 300)
-                .foregroundStyle(Color.primary.opacity(0.06))
-                .offset(x: 40, y: 10)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
+            GeometryReader { g in
+                let w = g.size.width
+                let cw = w * 1.26
+                let ch = cw * img.size.height / max(img.size.width, 1)
+                Image(nsImage: img)
+                    .renderingMode(.template)
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: cw, height: ch)
+                    .foregroundStyle(Color.primary.opacity(Self.crowOpacity))
+                    .offset(x: -w * 0.36, y: w * 0.575)
+                    .frame(width: w, height: g.size.height, alignment: .topLeading)
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
         }
     }
+
+    private static var crowOpacity: Double { 0.32 }
 
     @MainActor private func chooseDestination() {
         let panel = NSOpenPanel()
