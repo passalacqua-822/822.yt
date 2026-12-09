@@ -175,6 +175,11 @@ struct ContentView: View {
             }
         }
         .disabled(optionsDisabled)
+        // Same soft halo as the bottom texts, so the size line stays readable over the crow.
+        .compositingGroup()
+        .shadow(color: Color(nsColor: .windowBackgroundColor), radius: 1)
+        .shadow(color: Color(nsColor: .windowBackgroundColor), radius: 3)
+        .shadow(color: Color(nsColor: .windowBackgroundColor), radius: 6)
     }
 
     @ViewBuilder private var sizeRow: some View {

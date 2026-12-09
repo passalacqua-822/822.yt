@@ -860,6 +860,7 @@ enum Fmt {
             return "\(Int((bytes / 1e6).rounded())) Mo"
         }
         f.maximumFractionDigits = bytes < 10e9 ? 1 : 0
+        f.minimumFractionDigits = bytes < 10e9 ? 1 : 0
         return (f.string(from: NSNumber(value: bytes / 1e9)) ?? "") + " Go"
     }
 
