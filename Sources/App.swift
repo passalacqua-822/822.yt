@@ -249,9 +249,12 @@ final class Downloader: ObservableObject {
 // MARK: - Self test (build check)
 
 enum SelfTest {
+    nonisolated static func say(_ s: String) {
+        FileHandle.standardOutput.write((s + "\n").data(using: .utf8)!)
+    }
+
     @MainActor
     static func run(url: String, dir: URL, mode: String) async -> Int32 {
-        func say(_ s: String) { FileHandle.standardOutput.write((s + "\n").data(using: .utf8)!) }
         let r = await Engine.prepareAndUpdate()
         say("ENGINE version=\(r.version ?? "none") updated=\(r.updated) online=\(r.online)")
         let runner = Runner()
@@ -266,7 +269,7 @@ enum SelfTest {
             let quality: Quality = mode == "small" ? .height(360) : .best
             let res = await Engine.download(info, kind: kind, quality: quality, compatible: mode != "raw",
                                             to: dir, runner: runner) { p in
-                say(String(format: "PROGRESS %@ %.3f", "\(p.step)", p.fraction))
+                SelfTest.say(String(format: "PROGRESS %@ %.3f", "\(p.step)", p.fraction))
             }
             switch res {
             case .success(let f):
