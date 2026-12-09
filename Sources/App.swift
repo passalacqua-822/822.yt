@@ -207,7 +207,8 @@ final class Downloader: ObservableObject {
     func download() {
         guard let info, phase == .ready || isFailed || isFinished, hasRoom else { return }
         phase = .downloading
-        progress = JobProgress(step: kind == .audio ? .audio : .video)
+        progress = JobProgress(step: kind == .audio ? .audio : .video,
+                               stages: (kind == .video && compatible) ? 2 : 1)
         let r = Runner()
         runner = r
         let kind = self.kind, quality = self.quality, compatible = self.compatible, dest = destination
@@ -222,10 +223,7 @@ final class Downloader: ObservableObject {
                                                to: dest, runner: r) { p in
                 Task { @MainActor in
                     guard Downloader.shared.runner === r else { return }
-                    // Never go backwards (streams report separately).
-                    var q = p
-                    q.fraction = max(q.fraction, Downloader.shared.progress.fraction)
-                    Downloader.shared.progress = q
+                    Downloader.shared.progress = p
                 }
             }
             guard runner === r else { return }

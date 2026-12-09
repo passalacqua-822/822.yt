@@ -50,9 +50,10 @@ enum Snapshot {
             ("3_pret", ready),
             ("4_choix_qualite", { ready($0); $0.quality = .height(1080) }),
             ("5_telechargement", { ready($0); $0.phase = .downloading
-                $0.progress = JobProgress(step: .video, fraction: 0.47, speed: 18_400_000, eta: 75) }),
+                $0.progress = JobProgress(step: .video, fraction: 0.47, done: 1.03e9, total: 2.2e9,
+                                          speed: 18_400_000, eta: 64, stage: 1, stages: 2) }),
             ("6_conversion", { ready($0); $0.phase = .downloading
-                $0.progress = JobProgress(step: .convert, fraction: 0.91) }),
+                $0.progress = JobProgress(step: .convert, fraction: 0.31, eta: 540, stage: 2, stages: 2) }),
             ("7_termine", { ready($0)
                 $0.phase = .finished(URL(fileURLWithPath: "/Users/lucas/Desktop/The Scars of Ali Boulala.mp4")) }),
             ("8_erreur", { ready($0); $0.phase = .failed(EngineError.botCheck.message) }),

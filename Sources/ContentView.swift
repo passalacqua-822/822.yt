@@ -228,12 +228,16 @@ struct ContentView: View {
 
     private var downloadingView: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(stepText).font(.headline)
+                if d.progress.stages > 1 {
+                    Text("étape \(d.progress.stage) sur \(d.progress.stages)").foregroundStyle(.secondary)
+                }
                 Spacer()
-                Text("\(Int((d.progress.fraction * 100).rounded())) %").monospacedDigit().foregroundStyle(.secondary)
+                Text("\(Int((d.progress.fraction * 100).rounded(.down))) %").monospacedDigit().foregroundStyle(.secondary)
             }
-            ProgressView(value: d.progress.fraction)
+            ProgressView(value: min(max(d.progress.fraction, 0), 1))
+                .animation(.linear(duration: 0.5), value: d.progress.fraction)
             HStack {
                 Text(detailText).font(.callout).foregroundStyle(.secondary).monospacedDigit()
                 Spacer()
@@ -244,16 +248,24 @@ struct ContentView: View {
 
     private var stepText: String {
         switch d.progress.step {
-        case .video: return "Téléchargement de l'image…"
-        case .audio: return "Téléchargement du son…"
-        case .convert: return d.kind == .audio ? "Préparation du fichier…" : "Conversion pour QuickTime et Premiere…"
+        case .video: return "Téléchargement de l'image"
+        case .audio: return "Téléchargement du son"
+        case .convert: return d.kind == .audio ? "Préparation du fichier" : "Conversion pour QuickTime et Premiere"
         }
     }
 
     private var detailText: String {
-        if d.progress.step == .convert { return "Avec la puce du Mac, laisse l'app ouverte" }
-        let parts = [Fmt.speed(d.progress.speed), Fmt.eta(d.progress.eta)].compactMap { $0 }
-        return parts.isEmpty ? "Connexion…" : parts.joined(separator: " · ")
+        let p = d.progress
+        if p.step == .convert {
+            return [Fmt.eta(p.eta) ?? "Calcul du temps restant…", "laisse l'app ouverte"].joined(separator: " · ")
+        }
+        var parts: [String] = []
+        if let done = p.done, let total = p.total, total > 1 {
+            parts.append("\(Fmt.gb(done)) sur \(Fmt.gb(total))")
+        }
+        parts.append(Fmt.speed(p.speed) ?? "mesure de la vitesse…")
+        if let e = Fmt.eta(p.eta) { parts.append(e) }
+        return p.done == nil ? "Connexion à YouTube…" : parts.joined(separator: " · ")
     }
 
     private func finishedView(_ file: URL) -> some View {

@@ -270,6 +270,8 @@ struct FormatInfo: Equatable {
 }
 
 struct SizeEstimate: Equatable {
+    var videoBytes: Double = 0
+    var audioBytes: Double = 0
     var download: Double    // what comes from YouTube
     var final: Double       // the file you get
     var needed: Double      // free space needed while working (download + file)
@@ -293,7 +295,7 @@ enum Estimate {
 
         if kind == .audio {
             let final = (audio?.acodec.hasPrefix("mp4a") ?? false) ? audioSize : 320_000 / 8 * d
-            return SizeEstimate(download: audioSize, final: final, needed: audioSize + final)
+            return SizeEstimate(videoBytes: 0, audioBytes: audioSize, download: audioSize, final: final, needed: audioSize + final)
         }
         var videos = info.formats.filter { $0.hasVideo }
         guard !videos.isEmpty else { return nil }
@@ -315,7 +317,8 @@ enum Estimate {
             let source = download * 8 / d
             final = targetBitrate(height: v.res, sourceBitrate: source) / 8 * d + 320_000 / 8 * d
         }
-        return SizeEstimate(download: download, final: final, needed: compatible ? download + final : download)
+        return SizeEstimate(videoBytes: vSize, audioBytes: v.hasAudio ? 0 : audioSize,
+                            download: download, final: final, needed: compatible ? download + final : download)
     }
 
     static func freeSpace(at folder: URL) -> Double? {
@@ -345,9 +348,29 @@ enum Step: Equatable {
 
 struct JobProgress: Equatable {
     var step: Step = .video
-    var fraction: Double = 0      // 0...1 for the whole job
-    var speed: Double? = nil      // bytes per second
-    var eta: Double? = nil        // seconds
+    var fraction: Double = 0      // 0...1 within the current stage (download, then conversion)
+    var done: Double? = nil       // bytes downloaded so far (image + sound)
+    var total: Double? = nil      // bytes expected
+    var speed: Double? = nil      // bytes per second, averaged over the last seconds
+    var eta: Double? = nil        // seconds left in this stage, averaged
+    var stage: Int = 1
+    var stages: Int = 1
+}
+
+/// Smooths the time left of a stage so it does not jump around.
+final class StageClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private let start = ProcessInfo.processInfo.systemUptime
+    private var eta: Double?
+
+    func eta(for fraction: Double) -> Double? {
+        lock.lock(); defer { lock.unlock() }
+        let elapsed = ProcessInfo.processInfo.systemUptime - start
+        guard fraction > 0.02, elapsed > 3 else { return nil }
+        let raw = elapsed * (1 - fraction) / fraction
+        eta = eta.map { $0 * 0.8 + raw * 0.2 } ?? raw
+        return eta
+    }
 }
 
 // MARK: - Engine
@@ -475,14 +498,18 @@ enum Engine {
         args += ["-P", job.path, "-o", "media.%(ext)s",
                  "--newline", "--progress",
                  "--progress-template",
-                 "download:822P|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(info.vcodec)s|%(progress.fragment_index)s|%(progress.fragment_count)s",
+                 "download:822P|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(info.vcodec)s|%(progress.fragment_index)s|%(progress.fragment_count)s|%(info.format_id)s",
                  "--print", "after_move:822F|%(filepath)s",
                  "--", info.url]
 
         let log = JobLog(title: info.title, url: info.url)
         defer { log.close() }
         log.write("yt-dlp " + args.joined(separator: " "))
-        let tracker = DownloadTracker(kind: kind, compatible: compatible, report: progress)
+        let stages = (kind == .video && compatible) ? 2 : 1
+        let expected = Estimate.compute(info, kind: kind, quality: quality, compatible: compatible)
+        let tracker = DownloadTracker(kind: kind, stages: stages,
+                                      expectedVideo: expected?.videoBytes ?? 0,
+                                      expectedAudio: expected?.audioBytes ?? 0, report: progress)
         let r = await runner.run(Tools.ytdlp, args) { line in
             tracker.feed(line)
             log.line(line)
@@ -499,7 +526,7 @@ enum Engine {
         if kind == .video && !compatible {
             let dest = uniqueURL(folder, name, file.pathExtension.isEmpty ? "mkv" : file.pathExtension)
             do { try fm.moveItem(at: file, to: dest) } catch { return .failure(.disk) }
-            progress(JobProgress(step: .convert, fraction: 1))
+            progress(JobProgress(step: .convert, fraction: 1, stage: stages, stages: stages))
             return .success(dest)
         }
 
@@ -507,9 +534,10 @@ enum Engine {
         let dest = uniqueURL(folder, name, kind == .audio ? "m4a" : "mp4")
         let probe = await Probe.read(file)
         let duration = probe.duration > 0 ? probe.duration : info.duration
-        let base = kind == .audio ? 0.9 : 0.7
+        let clock = StageClock()
+        progress(JobProgress(step: .convert, fraction: 0, stage: stages, stages: stages))
         let report: @Sendable (Double) -> Void = { p in
-            progress(JobProgress(step: .convert, fraction: base + (1 - base) * p))
+            progress(JobProgress(step: .convert, fraction: p, eta: clock.eta(for: p), stage: stages, stages: stages))
         }
 
         var ok = false, diskFull = false
@@ -525,7 +553,7 @@ enum Engine {
         if runner.isCancelled { try? fm.removeItem(at: dest); return .failure(.cancelled) }
         if diskFull { return .failure(.disk) }
         guard ok else { return .failure(.convert) }
-        progress(JobProgress(step: .convert, fraction: 1))
+        progress(JobProgress(step: .convert, fraction: 1, stage: stages, stages: stages))
         return .success(dest)
     }
 
@@ -557,20 +585,33 @@ enum Engine {
     }
 }
 
-/// Turns yt-dlp progress lines into one progress value for the whole job.
+/// Turns yt-dlp's progress lines into one steady progress for the whole download (image + sound):
+/// bytes received over bytes expected, and a speed averaged over the last 10 seconds,
+/// so the numbers do not jump each time YouTube's connection is renewed.
 final class DownloadTracker: @unchecked Sendable {
     private let lock = NSLock()
     private let kind: MediaKind
+    private let stages: Int
+    private let expectedVideo: Double
+    private let expectedAudio: Double
     private let report: @Sendable (JobProgress) -> Void
-    private let downloadShare: Double
-    private var stream = 0
+    private var streams: [String: (done: Double, total: Double)] = [:]
+    private var soundSeen = false
+    private var guessStream = 0
     private var lastBytes: Double = 0
+    private var samples: [(t: Double, bytes: Double)] = []
+    private var speed: Double?
+    private var eta: Double?
+    private var shown: Double = 0
     private var _file: URL?
 
-    init(kind: MediaKind, compatible: Bool, report: @escaping @Sendable (JobProgress) -> Void) {
+    init(kind: MediaKind, stages: Int, expectedVideo: Double, expectedAudio: Double,
+         report: @escaping @Sendable (JobProgress) -> Void) {
         self.kind = kind
+        self.stages = stages
+        self.expectedVideo = expectedVideo
+        self.expectedAudio = expectedAudio
         self.report = report
-        downloadShare = (kind == .video && compatible) ? 0.7 : (kind == .audio ? 0.9 : 1.0)
     }
 
     var file: URL? { lock.lock(); defer { lock.unlock() }; return _file }
@@ -584,36 +625,50 @@ final class DownloadTracker: @unchecked Sendable {
         let f = line.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
         guard f.count >= 7 else { return }
         let done = Double(f[1]) ?? 0
-        let total = Double(f[2]) ?? Double(f[3]) ?? 0
-        let speed = Double(f[4])
-        let eta = Double(f[5])
-        let isAudio = f[6] == "none"
+        let exact = Double(f[2])
+        let est = Double(f[3])
+        let codec = f[6]
         let fragIndex = f.count > 7 ? Double(f[7]) : nil
         let fragCount = f.count > 8 ? Double(f[8]) : nil
+        let formatID = f.count > 9 ? f[9] : ""
+        let codecKnown = !codec.isEmpty && codec != "NA"
 
-        // yt-dlp says which stream it is downloading ("none" = sound). Only when it can't tell,
-        // guess from the byte count starting over (image first, then sound).
-        let codecKnown = !f[6].isEmpty && f[6] != "NA"
         lock.lock()
-        if !codecKnown && done + 1 < lastBytes { stream += 1 }
+        // Which stream: yt-dlp says it ("none" = sound). Only if it can't, guess from the count starting over.
+        if !codecKnown && done + 1 < lastBytes { guessStream += 1 }
         lastBytes = done
-        let soundNow = codecKnown ? isAudio : stream >= 1
-        lock.unlock()
+        let sound = kind == .audio || (codecKnown ? codec == "none" : guessStream >= 1)
+        if sound { soundSeen = true }
+        let key = (!formatID.isEmpty && formatID != "NA") ? formatID : (sound ? "a" : "v\(guessStream)")
 
-        // Fragmented streams: the count of pieces is exact, the byte total is only an estimate.
-        var part = total > 0 ? min(done / total, 1) : 0
-        if let i = fragIndex, let c = fragCount, c > 0 { part = min(i / c, 1) }
-        var p = JobProgress(speed: speed, eta: eta)
-        if kind == .audio {
-            p.step = .audio
-            p.fraction = downloadShare * part
-        } else if soundNow {
-            p.step = .audio
-            p.fraction = downloadShare * (0.92 + 0.08 * part)
-        } else {
-            p.step = .video
-            p.fraction = downloadShare * 0.92 * part
+        // Size of this stream: exact, else from the pieces received, else yt-dlp's guess, else ours.
+        var t = exact ?? 0
+        if t <= 0, let i = fragIndex, let c = fragCount, c > 0, i > 0 { t = done * c / i }
+        if t <= 0 { t = est ?? 0 }
+        if t <= 0 { t = sound ? expectedAudio : expectedVideo }
+        streams[key] = (done, max(t, done))
+
+        let sumDone = streams.values.reduce(0) { $0 + $1.done }
+        var sumTotal = streams.values.reduce(0) { $0 + $1.total }
+        if kind == .video && !soundSeen { sumTotal += expectedAudio }   // the sound comes after the image
+        sumTotal = max(sumTotal, sumDone, 1)
+
+        // Speed averaged over the last 10 seconds, then smoothed again.
+        let now = ProcessInfo.processInfo.systemUptime
+        samples.append((now, sumDone))
+        while samples.count > 2, now - samples[0].t > 10 { samples.removeFirst() }
+        if let first = samples.first, now - first.t >= 2 {
+            let inst = max(0, (sumDone - first.bytes) / (now - first.t))
+            speed = speed.map { $0 * 0.6 + inst * 0.4 } ?? inst
         }
+        if let s = speed, s > 1000 {
+            let e = (sumTotal - sumDone) / s
+            eta = eta.map { $0 * 0.75 + e * 0.25 } ?? e
+        }
+        shown = max(shown, min(sumDone / sumTotal, 1))   // never goes backwards
+        let p = JobProgress(step: sound ? .audio : .video, fraction: shown, done: sumDone, total: sumTotal,
+                            speed: speed, eta: eta, stage: 1, stages: stages)
+        lock.unlock()
         report(p)
     }
 }
