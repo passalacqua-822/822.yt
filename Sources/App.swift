@@ -204,7 +204,12 @@ final class Downloader: ObservableObject {
         let r = Runner()
         runner = r
         let kind = self.kind, quality = self.quality, compatible = self.compatible, dest = destination
+        // Full priority while downloading, even if the window is hidden or behind other apps:
+        // no App Nap, and the Mac does not go to sleep (the screen still can).
+        let activity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiated, .idleSystemSleepDisabled], reason: "Téléchargement 822.YT")
         Task {
+            defer { ProcessInfo.processInfo.endActivity(activity) }
             if let t = engineTask { await t.value }
             let result = await Engine.download(info, kind: kind, quality: quality, compatible: compatible,
                                                to: dest, runner: r) { p in

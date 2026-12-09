@@ -128,6 +128,7 @@ final class Runner: @unchecked Sendable {
             p.standardOutput = out
             p.standardError = err
             p.standardInput = FileHandle.nullDevice
+            p.qualityOfService = .userInitiated
 
             let state = OutputState(keepStdout: keepStdout, onLine: onLine)
             let group = DispatchGroup()
