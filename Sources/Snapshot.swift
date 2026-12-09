@@ -18,7 +18,15 @@ enum Snapshot {
         title: "The Scars of Ali Boulala",
         duration: 6367,
         heights: [2160, 1440, 1080, 720, 480, 360, 240, 144],
-        thumbnailURL: nil)
+        thumbnailURL: nil,
+        formats: [
+            FormatInfo(res: 2160, fps: 24, vcodec: "vp09.00.50.08", acodec: "none", bytes: 9.8e9, tbr: 12300, hdr: false),
+            FormatInfo(res: 2160, fps: 24, vcodec: "av01.0.12M.08", acodec: "none", bytes: 8.1e9, tbr: 10200, hdr: false),
+            FormatInfo(res: 1080, fps: 24, vcodec: "vp09.00.40.08", acodec: "none", bytes: 1.9e9, tbr: 2400, hdr: false),
+            FormatInfo(res: 1080, fps: 24, vcodec: "avc1.640028", acodec: "none", bytes: 2.4e9, tbr: 3000, hdr: false),
+            FormatInfo(res: 0, fps: 0, vcodec: "none", acodec: "opus", bytes: 1.0e8, tbr: 130, hdr: false),
+            FormatInfo(res: 0, fps: 0, vcodec: "none", acodec: "mp4a.40.2", bytes: 1.0e8, tbr: 129, hdr: false),
+        ])
 
     static var sampleThumb: NSImage {
         let img = NSImage(size: NSSize(width: 320, height: 180))
@@ -51,6 +59,7 @@ enum Snapshot {
             ("9_son_seul", { ready($0); $0.kind = .audio }),
             ("10_lien_invalide", { $0.link = "bonjour"; $0.analyseError = EngineError.unsupported.message }),
             ("11_brut", { ready($0); $0.compatible = false }),
+            ("12_pas_de_place", { ready($0); $0.freeSpaceOverride = 7.5e9 }),
         ]
         let looks: [(String, NSAppearance.Name)] = [("sombre", .darkAqua), ("clair", .aqua)]
         let size = ContentView.size
@@ -60,7 +69,8 @@ enum Snapshot {
                 let model = Downloader()
                 model.kind = .video
                 model.compatible = true
-                model.engine = .ready("2026.12.01")
+                model.engine = .ready("2026.12.06")
+                model.freeSpaceOverride = 180e9
                 setup(model)
                 let root = ContentView()
                     .environmentObject(model)

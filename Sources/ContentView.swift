@@ -161,8 +161,37 @@ struct ContentView: View {
                 }
                 .disabled(d.phase == .downloading)
             }
+            GridRow {
+                label("Taille")
+                sizeRow
+            }
         }
         .disabled(optionsDisabled)
+    }
+
+    @ViewBuilder private var sizeRow: some View {
+        if let e = d.estimate {
+            let free = d.freeSpace
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Image(systemName: d.hasRoom ? "checkmark.circle" : "exclamationmark.triangle.fill")
+                        .foregroundStyle(d.hasRoom ? Color.green : Color.orange)
+                    Text("Environ \(Fmt.gb(e.final))")
+                    if let free { Text("· il reste \(Fmt.gb(free))").foregroundStyle(.secondary) }
+                }
+                if !d.hasRoom {
+                    Text("Pas assez de place : il faut environ \(Fmt.gb(e.needed)) libres pendant le téléchargement")
+                        .font(.caption).foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if e.needed > e.final * 1.05 {
+                    Text("Il faut environ \(Fmt.gb(e.needed)) libres pendant la conversion")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .help("Estimation d'après les informations de YouTube")
+        } else {
+            Text(d.info == nil ? "Après l'analyse" : "Inconnue").foregroundStyle(.secondary)
+        }
     }
 
     private func label(_ s: String) -> some View {
@@ -187,7 +216,7 @@ struct ContentView: View {
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
                 .keyboardShortcut(d.phase == .ready ? KeyboardShortcut.defaultAction : KeyboardShortcut("d", modifiers: [.command]))
-                .disabled(d.phase != .ready)
+                .disabled(d.phase != .ready || !d.hasRoom)
             }
         }
         .frame(height: 110, alignment: .bottom)

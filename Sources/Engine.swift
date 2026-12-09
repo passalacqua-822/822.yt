@@ -238,6 +238,91 @@ struct VideoInfo: Equatable {
     var heights: [Int]          // available video heights, highest first
     var thumbnailURL: URL?
     var isLive: Bool = false
+    var formats: [FormatInfo] = []
+}
+
+/// One stream offered by YouTube, kept to estimate the size of a download.
+struct FormatInfo: Equatable {
+    var res: Int            // smaller side of the picture, 0 for sound only
+    var fps: Double
+    var vcodec: String
+    var acodec: String
+    var bytes: Double?      // exact or approximate size
+    var tbr: Double         // total bitrate, kb/s
+    var hdr: Bool
+
+    var hasVideo: Bool { !vcodec.isEmpty && vcodec != "none" }
+    var hasAudio: Bool { !acodec.isEmpty && acodec != "none" }
+
+    func size(_ duration: Double) -> Double { bytes ?? tbr * 1000 / 8 * duration }
+
+    /// yt-dlp's codec order: AV1 > VP9 > HEVC > H.264.
+    var codecRank: Int {
+        let c = vcodec.lowercased()
+        if c.hasPrefix("av01") { return 4 }
+        if c.hasPrefix("vp9") || c.hasPrefix("vp09") { return 3 }
+        if c.hasPrefix("hev") || c.hasPrefix("hvc") || c.hasPrefix("h265") { return 2 }
+        if c.hasPrefix("avc") || c.hasPrefix("h264") { return 1 }
+        return 0
+    }
+    var isEditable: Bool { codecRank == 1 || codecRank == 2 }   // H.264 / HEVC: no conversion needed
+}
+
+struct SizeEstimate: Equatable {
+    var download: Double    // what comes from YouTube
+    var final: Double       // the file you get
+    var needed: Double      // free space needed while working (download + file)
+}
+
+enum Estimate {
+    /// Bitrate used to convert VP9 / AV1 to HEVC: about 2.5 times the source, so the result looks identical.
+    static func targetBitrate(height: Int, sourceBitrate: Double) -> Double {
+        let floor: Double = height >= 2000 ? 20e6 : height >= 1400 ? 12e6 : height >= 1000 ? 6e6
+                          : height >= 700 ? 3e6 : 2e6
+        return max(floor, sourceBitrate * 2.5)
+    }
+
+    /// Mirrors the choice yt-dlp makes with the app's settings (resolution, frame rate, SDR, codec).
+    static func compute(_ info: VideoInfo, kind: MediaKind, quality: Quality, compatible: Bool) -> SizeEstimate? {
+        let d = info.duration
+        guard d > 0, !info.formats.isEmpty else { return nil }
+        let audios = info.formats.filter { $0.hasAudio && !$0.hasVideo }
+        let audio = audios.max { ($0.acodec.hasPrefix("opus") ? 1 : 0, $0.tbr) < ($1.acodec.hasPrefix("opus") ? 1 : 0, $1.tbr) }
+        let audioSize = audio?.size(d) ?? 128_000 / 8 * d
+
+        if kind == .audio {
+            let final = (audio?.acodec.hasPrefix("mp4a") ?? false) ? audioSize : 320_000 / 8 * d
+            return SizeEstimate(download: audioSize, final: final, needed: audioSize + final)
+        }
+        var videos = info.formats.filter { $0.hasVideo }
+        guard !videos.isEmpty else { return nil }
+        if case .height(let h) = quality {
+            let under = videos.filter { $0.res <= h }
+            if !under.isEmpty { videos = under }
+        }
+        let maxRes = videos.map(\.res).max() ?? 0
+        videos = videos.filter { $0.res == maxRes }
+        let maxFps = videos.map(\.fps).max() ?? 0
+        videos = videos.filter { $0.fps == maxFps }
+        if videos.contains(where: { !$0.hdr }) { videos = videos.filter { !$0.hdr } }
+        guard let v = videos.max(by: { ($0.codecRank, $0.tbr) < ($1.codecRank, $1.tbr) }) else { return nil }
+
+        let vSize = v.size(d)
+        let download = vSize + (v.hasAudio ? 0 : audioSize)
+        var final = download
+        if compatible && !v.isEditable {
+            let source = download * 8 / d
+            final = targetBitrate(height: v.res, sourceBitrate: source) / 8 * d + 320_000 / 8 * d
+        }
+        return SizeEstimate(download: download, final: final, needed: compatible ? download + final : download)
+    }
+
+    static func freeSpace(at folder: URL) -> Double? {
+        let u = URL(fileURLWithPath: folder.path)
+        guard let v = try? u.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
+              let free = v.volumeAvailableCapacityForImportantUsage else { return nil }
+        return Double(free)
+    }
 }
 
 // MARK: - Choices
@@ -312,7 +397,18 @@ enum Engine {
             return .failure(EngineError.from(r.stderr))
         }
         var heights = Set<Int>()
+        var formats: [FormatInfo] = []
+        func num(_ v: Any?) -> Double? { (v as? NSNumber)?.doubleValue }
         for f in obj["formats"] as? [[String: Any]] ?? [] {
+            let w = f["width"] as? Int ?? 0, h = f["height"] as? Int ?? 0
+            let vc = f["vcodec"] as? String ?? "", ac = f["acodec"] as? String ?? ""
+            let proto = f["protocol"] as? String ?? ""
+            if (vc != "none" || ac != "none") && proto != "mhtml" {
+                formats.append(FormatInfo(
+                    res: (w > 0 && h > 0) ? min(w, h) : h, fps: num(f["fps"]) ?? 0, vcodec: vc, acodec: ac,
+                    bytes: num(f["filesize"]) ?? num(f["filesize_approx"]), tbr: num(f["tbr"]) ?? 0,
+                    hdr: (f["dynamic_range"] as? String).map { $0 != "SDR" } ?? false))
+            }
             let vcodec = f["vcodec"] as? String ?? ""
             guard vcodec != "none", !vcodec.isEmpty || f["height"] != nil else { continue }
             if let w = f["width"] as? Int, let h = f["height"] as? Int, w > 0, h > 0 {
@@ -337,7 +433,8 @@ enum Engine {
             duration: (obj["duration"] as? Double) ?? Double(obj["duration"] as? Int ?? 0),
             heights: heights.sorted(by: >),
             thumbnailURL: thumb,
-            isLive: (obj["is_live"] as? Bool) ?? false)
+            isLive: (obj["is_live"] as? Bool) ?? false,
+            formats: formats)
         return .success(info)
     }
 
@@ -404,16 +501,18 @@ enum Engine {
             progress(JobProgress(step: .convert, fraction: base + (1 - base) * p))
         }
 
-        var ok = false
+        var ok = false, diskFull = false
         for plan in Convert.plans(for: probe, kind: kind) {
             if runner.isCancelled { break }
             log.write("ffmpeg " + plan.joined(separator: " "))
-            ok = await Convert.run(file, to: dest, args: plan, duration: duration, runner: runner, log: log, progress: report)
-            log.write("ffmpeg ok=\(ok)")
-            if ok { break }
-            try? fm.removeItem(at: dest)
+            let r = await Convert.run(file, to: dest, args: plan, duration: duration, runner: runner, log: log, progress: report)
+            ok = r.ok; diskFull = r.diskFull
+            log.write("ffmpeg ok=\(ok) diskFull=\(diskFull)")
+            if !ok { try? fm.removeItem(at: dest) }
+            if ok || diskFull { break }   // no point trying the slower encoder when the disk is full
         }
         if runner.isCancelled { try? fm.removeItem(at: dest); return .failure(.cancelled) }
+        if diskFull { return .failure(.disk) }
         guard ok else { return .failure(.convert) }
         progress(JobProgress(step: .convert, fraction: 1))
         return .success(dest)
@@ -481,11 +580,13 @@ final class DownloadTracker: @unchecked Sendable {
         let fragIndex = f.count > 7 ? Double(f[7]) : nil
         let fragCount = f.count > 8 ? Double(f[8]) : nil
 
+        // yt-dlp says which stream it is downloading ("none" = sound). Only when it can't tell,
+        // guess from the byte count starting over (image first, then sound).
+        let codecKnown = !f[6].isEmpty && f[6] != "NA"
         lock.lock()
-        // A new stream starts when the byte count drops (video first, then sound).
-        if done + 1 < lastBytes { stream += 1 }
+        if !codecKnown && done + 1 < lastBytes { stream += 1 }
         lastBytes = done
-        let s = stream
+        let soundNow = codecKnown ? isAudio : stream >= 1
         lock.unlock()
 
         // Fragmented streams: the count of pieces is exact, the byte total is only an estimate.
@@ -495,7 +596,7 @@ final class DownloadTracker: @unchecked Sendable {
         if kind == .audio {
             p.step = .audio
             p.fraction = downloadShare * part
-        } else if isAudio || s >= 1 {
+        } else if soundNow {
             p.step = .audio
             p.fraction = downloadShare * (0.92 + 0.08 * part)
         } else {
@@ -567,10 +668,8 @@ enum Convert {
         }
 
         // VP9 / AV1 (YouTube's best streams): re-encode to 10-bit HEVC with the Mac's encoder,
-        // "quality first", at about twice the source bitrate so the result is visually identical.
-        let floor: Double = p.height >= 2000 ? 50e6 : p.height >= 1400 ? 30e6 : p.height >= 1000 ? 16e6
-                          : p.height >= 700 ? 8e6 : 4e6
-        let target = Int(max(floor, p.bitrate * 2))
+        // "quality first", at about 2.5 times the source bitrate so the result is visually identical.
+        let target = Int(Estimate.targetBitrate(height: p.height, sourceBitrate: p.bitrate))
         let hw = ["-c:v", "hevc_videotoolbox", "-prio_speed", "0",
                   "-b:v", "\(target)", "-maxrate", "\(Int(Double(target) * 1.5))", "-bufsize", "\(target * 2)",
                   "-pix_fmt", "p010le", "-profile:v", "main10", "-tag:v", "hvc1", "-allow_sw", "1"]
@@ -579,14 +678,15 @@ enum Convert {
     }
 
     static func run(_ input: URL, to output: URL, args: [String], duration: Double,
-                    runner: Runner, log: JobLog? = nil, progress: @escaping @Sendable (Double) -> Void) async -> Bool {
+                    runner: Runner, log: JobLog? = nil, progress: @escaping @Sendable (Double) -> Void) async -> (ok: Bool, diskFull: Bool) {
         let parser = TimeParser(duration: duration, progress)
         let r = await runner.run(Tools.ffmpeg,
                                  ["-hide_banner", "-nostdin", "-y", "-i", input.path] + args + [output.path]) {
             parser.feed($0)
             log?.line($0)
         }
-        return r.status == 0 && FileManager.default.fileExists(atPath: output.path)
+        let full = r.stderr.localizedCaseInsensitiveContains("No space left")
+        return (r.status == 0 && FileManager.default.fileExists(atPath: output.path), full)
     }
 }
 
@@ -632,8 +732,8 @@ enum EngineError: Error, Equatable {
         case .botCheck: return "YouTube demande une vérification. Réessaie dans quelques minutes, ou clique sur « Vérifier les mises à jour »."
         case .unsupported: return "Ce lien n'est pas reconnu. Copie l'adresse complète de la vidéo."
         case .network: return "Pas de connexion internet ?"
-        case .disk: return "Impossible d'écrire le fichier. Vérifie l'espace disque et le dossier choisi."
-        case .convert: return "Le téléchargement a marché, mais la conversion a échoué. Désactive « Lisible partout » pour garder le fichier d'origine."
+        case .disk: return "Plus assez de place sur le disque. Libère de l'espace puis réessaie."
+        case .convert: return "Le téléchargement a marché, mais la conversion a échoué. Clique sur « Journal » et envoie-le pour qu'on trouve la cause."
         case .other(let s): return s
         }
     }
@@ -684,6 +784,16 @@ enum Fmt {
         f.maximumFractionDigits = mo < 10 ? 1 : 0
         f.minimumFractionDigits = 0
         return (f.string(from: NSNumber(value: mo)) ?? "\(mo)") + " Mo/s"
+    }
+
+    static func gb(_ bytes: Double) -> String {
+        let f = NumberFormatter()
+        f.locale = Locale(identifier: "fr_FR")
+        if bytes < 1e9 {
+            return "\(Int((bytes / 1e6).rounded())) Mo"
+        }
+        f.maximumFractionDigits = bytes < 10e9 ? 1 : 0
+        return (f.string(from: NSNumber(value: bytes / 1e9)) ?? "") + " Go"
     }
 
     static func eta(_ s: Double?) -> String? {

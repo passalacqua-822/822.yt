@@ -198,7 +198,7 @@ final class Downloader: ObservableObject {
     // MARK: Download
 
     func download() {
-        guard let info, phase == .ready || isFailed || isFinished else { return }
+        guard let info, phase == .ready || isFailed || isFinished, hasRoom else { return }
         phase = .downloading
         progress = JobProgress(step: kind == .audio ? .audio : .video)
         let r = Runner()
@@ -235,6 +235,22 @@ final class Downloader: ObservableObject {
     func cancel() {
         runner?.cancel()
         if phase == .analysing { phase = .empty }
+    }
+
+    /// Lets the build screenshots show the "not enough space" case.
+    var freeSpaceOverride: Double?
+
+    var estimate: SizeEstimate? {
+        guard let info else { return nil }
+        return Estimate.compute(info, kind: kind, quality: quality, compatible: compatible)
+    }
+
+    var freeSpace: Double? { freeSpaceOverride ?? Estimate.freeSpace(at: destination) }
+
+    /// False only when we are sure the download will not fit.
+    var hasRoom: Bool {
+        guard let e = estimate, let free = freeSpace else { return true }
+        return e.needed <= free
     }
 
     var qualityChoices: [Quality] {
