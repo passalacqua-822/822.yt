@@ -492,6 +492,7 @@ enum Engine {
             // SDR preferred over HDR so colours stay right in Premiere and QuickTime.
             // "Lisible partout" converts this same file afterwards.
             args += ["-f", "bv*+ba/b", "-S", "res\(cap),fps,+hdr", "--merge-output-format", "mkv"]
+            if !compatible { args += ["--remux-video", "mkv"] }   // "Brut" always gives a .MKV
         case .audio:
             args += ["-f", "ba/b", "-S", "acodec,abr"]
         }
@@ -524,7 +525,7 @@ enum Engine {
         let name = safeName(info.title)
 
         if kind == .video && !compatible {
-            let dest = uniqueURL(folder, name, file.pathExtension.isEmpty ? "mkv" : file.pathExtension)
+            let dest = uniqueURL(folder, name, "mkv")
             do { try fm.moveItem(at: file, to: dest) } catch { return .failure(.disk) }
             progress(JobProgress(step: .convert, fraction: 1, stage: stages, stages: stages))
             return .success(dest)

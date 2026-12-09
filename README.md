@@ -12,11 +12,13 @@ Petite app Mac pour télécharger une vidéo YouTube dans la meilleure qualité 
 
 ## Options
 
-- **Vidéo .MP4** ou **Son seul .M4A**.
-- **Lisible partout** (activé par défaut) : en 2K et 4K, YouTube ne fournit que du VP9 ou de l'AV1,
-  que QuickTime et Premiere ne lisent pas toujours. L'app les reconvertit en HEVC avec la puce du Mac,
-  à débit élevé. Jusqu'en 1080p, elle prend directement le H.264 de YouTube, sans reconversion.
-- Désactivé : le fichier YouTube brut (.mkv, VP9 ou AV1), sans aucune perte.
+- **Format** : **Vidéo** ou **Son seul** (.M4A, son AAC qui s'ouvre dans tous les logiciels).
+- **Compatibilité** :
+  - **Lisible partout .MP4** (par défaut) : l'app télécharge le meilleur flux YouTube (VP9 ou AV1),
+    puis le reconvertit en HEVC 10 bits avec la puce du Mac, à environ 2,5 fois le débit d'origine :
+    aucune perte visible, et le fichier s'ouvre dans QuickTime, Premiere Pro et sur iPhone.
+  - **Brut .MKV** : le fichier de YouTube tel quel, sans aucune reconversion (Premiere Pro ne l'ouvre pas).
+- **Taille** : l'app estime la taille du fichier et vérifie qu'il reste assez de place avant de commencer.
 
 Le moteur de téléchargement (yt-dlp) se met à jour tout seul à chaque ouverture,
 car YouTube change souvent son fonctionnement. Le bouton « Vérifier les mises à jour » relance la vérification.

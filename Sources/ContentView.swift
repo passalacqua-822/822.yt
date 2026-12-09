@@ -116,7 +116,7 @@ struct ContentView: View {
                 label("Format")
                 Picker("", selection: $d.kind) {
                     ForEach(MediaKind.allCases) { k in
-                        Text(k == .video ? "Vidéo .MP4" : "Son seul .M4A").tag(k)
+                        Text(k == .video ? "Vidéo" : "Son seul").tag(k)
                     }
                 }
                 .pickerStyle(.segmented)
@@ -136,14 +136,22 @@ struct ContentView: View {
             GridRow {
                 label("Compatibilité")
                 VStack(alignment: .leading, spacing: 3) {
-                    Toggle(isOn: $d.compatible) { Text("Lisible partout (QuickTime, Premiere)") }
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
-                        .disabled(d.kind == .audio)
-                        .help("Activé : MP4 en H.264 ou HEVC, qui s'ouvre partout. Les vidéos 2K et 4K sont reconverties avec la puce du Mac.\nDésactivé : fichier YouTube tel quel (.mkv, VP9 ou AV1), sans reconversion.")
-                    Text(d.kind == .audio ? "Son en AAC, lisible partout"
-                         : d.compatible ? "MP4 compatible, reconverti si besoin"
-                         : "Fichier YouTube brut, sans reconversion")
+                    if d.kind == .audio {
+                        Text("Lisible partout .M4A")
+                    } else {
+                        Picker("", selection: $d.compatible) {
+                            Text("Lisible partout .MP4").tag(true)
+                            Text("Brut .MKV").tag(false)
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .modifier(NoFocusRing())
+                        .frame(width: 300)
+                        .help("Lisible partout : .MP4 qui s'ouvre dans QuickTime, Premiere Pro et sur iPhone. Les vidéos en VP9 ou AV1 sont reconverties avec la puce du Mac, sans perte visible.\nBrut : le fichier de YouTube tel quel (.MKV, VP9 ou AV1), sans aucune reconversion. Premiere Pro ne l'ouvre pas.")
+                    }
+                    Text(d.kind == .audio ? "Son en AAC, s'ouvre dans tous les logiciels"
+                         : d.compatible ? "S'ouvre dans tous les logiciels, reconverti si besoin"
+                         : "Fichier YouTube tel quel, sans reconversion")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -250,7 +258,7 @@ struct ContentView: View {
         switch d.progress.step {
         case .video: return "Téléchargement de l'image"
         case .audio: return "Téléchargement du son"
-        case .convert: return d.kind == .audio ? "Préparation du fichier" : "Conversion pour QuickTime et Premiere"
+        case .convert: return d.kind == .audio ? "Préparation du .M4A" : "Conversion en .MP4"
         }
     }
 
