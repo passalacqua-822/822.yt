@@ -23,7 +23,6 @@ struct ContentView: View {
             footer
         }
         .frame(width: Self.size.width, height: Self.size.height)
-        .onAppear { d.pasteIfUseful() }
     }
 
     // MARK: Link
@@ -116,7 +115,7 @@ struct ContentView: View {
                 label("Format")
                 Picker("", selection: $d.kind) {
                     ForEach(MediaKind.allCases) { k in
-                        Text(k == .video ? "Vidéo" : "Son seul").tag(k)
+                        Text(k == .video ? "Vidéo" : "Son").tag(k)
                     }
                 }
                 .pickerStyle(.segmented)
@@ -261,7 +260,7 @@ struct ContentView: View {
 
     private var stepText: String {
         switch d.progress.step {
-        case .video: return "Téléchargement de l'image"
+        case .video: return "Téléchargement vidéo"
         case .audio: return "Téléchargement du son"
         case .convert: return d.kind == .audio ? "Préparation du .M4A" : "Conversion en .MP4"
         }

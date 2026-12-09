@@ -338,7 +338,7 @@ enum Quality: Hashable {
 
 enum MediaKind: String, CaseIterable, Identifiable {
     case video = "Vidéo"
-    case audio = "Son seul"
+    case audio = "Son"
     var id: String { rawValue }
 }
 

@@ -21,6 +21,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Task { exit(await SelfTest.run(url: url, dir: dir, mode: mode)) }
             return
         }
+        Downloader.forgetOldSettings()
         Task { await Downloader.shared.prepareEngine() }
     }
 }
@@ -70,14 +71,11 @@ final class Downloader: ObservableObject {
     @Published var info: VideoInfo?
     @Published var thumbnail: NSImage?
     @Published var quality: Quality = .best
-    @Published var kind: MediaKind = MediaKind(rawValue: UserDefaults.standard.string(forKey: "kind") ?? "") ?? .video {
-        didSet { UserDefaults.standard.set(kind.rawValue, forKey: "kind") }
-    }
-    @Published var compatible: Bool = UserDefaults.standard.object(forKey: "compatible") as? Bool ?? true {
-        didSet { UserDefaults.standard.set(compatible, forKey: "compatible") }
-    }
+    // Every launch starts from the default settings: nothing is remembered between sessions.
+    @Published var kind: MediaKind = .video
+    @Published var compatible: Bool = true
     @Published var progress = JobProgress()
-    @Published var destination: URL = Downloader.savedDestination()
+    @Published var destination: URL = Downloader.defaultDestination
     @Published var engine: EngineState = .checking
     @Published var analyseError: String?
 
@@ -91,14 +89,9 @@ final class Downloader: ObservableObject {
         return fm.urls(for: .desktopDirectory, in: .userDomainMask).first ?? fm.homeDirectoryForCurrentUser
     }
 
-    nonisolated static func savedDestination() -> URL {
-        if let path = UserDefaults.standard.string(forKey: destinationKey) {
-            var isDir: ObjCBool = false
-            if FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue {
-                return URL(fileURLWithPath: path, isDirectory: true)
-            }
-        }
-        return defaultDestination
+    /// Removes what older versions remembered (link choices, folder), so each launch is a fresh start.
+    nonisolated static func forgetOldSettings() {
+        for key in ["kind", "compatible", destinationKey] { UserDefaults.standard.removeObject(forKey: key) }
     }
 
     var isDefaultDestination: Bool { destination.standardizedFileURL == Self.defaultDestination.standardizedFileURL }
@@ -110,12 +103,10 @@ final class Downloader: ObservableObject {
 
     func setDestination(_ url: URL) {
         destination = url
-        UserDefaults.standard.set(url.path, forKey: Self.destinationKey)
     }
 
     func resetDestination() {
         destination = Self.defaultDestination
-        UserDefaults.standard.removeObject(forKey: Self.destinationKey)
     }
 
     var isBusy: Bool { phase == .analysing || phase == .downloading }
@@ -136,13 +127,6 @@ final class Downloader: ObservableObject {
     }
 
     // MARK: Analyse
-
-    func pasteIfUseful() {
-        guard link.isEmpty, phase == .empty,
-              let s = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
-              s.hasPrefix("http"), !s.contains(" "), s.count < 2000 else { return }
-        link = s
-    }
 
     func analyse() {
         let url = link.trimmingCharacters(in: .whitespacesAndNewlines)

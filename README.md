@@ -5,14 +5,15 @@ Petite app Mac pour télécharger une vidéo YouTube dans la meilleure qualité 
 
 ## Utilisation
 
-1. Copie le lien de la vidéo (l'app le colle toute seule à l'ouverture).
+1. Colle le lien de la vidéo dans le champ.
 2. Clique sur **Analyser** : l'app affiche le titre et les qualités disponibles.
 3. Choisis la qualité et le format, puis **Télécharger**.
-   Le fichier arrive sur le **Bureau** (bouton « Changer… » pour un autre dossier, l'app s'en souvient).
+   Le fichier arrive sur le **Bureau** (bouton « Changer… » pour un autre dossier).
+   À chaque ouverture, l'app repart des réglages par défaut.
 
 ## Options
 
-- **Format** : **Vidéo** ou **Son seul** (.M4A, son AAC qui s'ouvre dans tous les logiciels).
+- **Format** : **Vidéo** ou **Son** (.M4A, son AAC qui s'ouvre dans tous les logiciels).
 - **Compatibilité** :
   - **Compression .MP4** (par défaut) : l'app télécharge le meilleur flux YouTube (VP9 ou AV1),
     puis le reconvertit en HEVC 10 bits avec la puce du Mac, à environ 2,5 fois le débit d'origine :
