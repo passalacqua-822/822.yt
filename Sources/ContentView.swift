@@ -137,17 +137,17 @@ struct ContentView: View {
                 label("Compatibilité")
                 VStack(alignment: .leading, spacing: 3) {
                     if d.kind == .audio {
-                        Text("Lisible partout .M4A")
+                        Text("Universel .M4A")
                     } else {
                         Picker("", selection: $d.compatible) {
-                            Text("Lisible partout .MP4").tag(true)
+                            Text("Universel .MP4").tag(true)
                             Text("Brut .MKV").tag(false)
                         }
                         .pickerStyle(.segmented)
                         .labelsHidden()
                         .modifier(NoFocusRing())
                         .frame(width: 300)
-                        .help("Lisible partout : .MP4 qui s'ouvre dans QuickTime, Premiere Pro et sur iPhone. Les vidéos en VP9 ou AV1 sont reconverties avec la puce du Mac, sans perte visible.\nBrut : le fichier de YouTube tel quel (.MKV, VP9 ou AV1), sans aucune reconversion. Premiere Pro ne l'ouvre pas.")
+                        .help("Universel : .MP4 qui s'ouvre dans QuickTime, Premiere Pro et sur iPhone. Les vidéos en VP9 ou AV1 sont reconverties avec la puce du Mac, sans perte visible.\nBrut : le fichier de YouTube tel quel (.MKV, VP9 ou AV1), sans aucune reconversion. Premiere Pro ne l'ouvre pas.")
                     }
                     Text(d.kind == .audio ? "Son en AAC, s'ouvre dans tous les logiciels"
                          : d.compatible ? "S'ouvre dans tous les logiciels, reconverti si besoin"

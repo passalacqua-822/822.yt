@@ -490,7 +490,7 @@ enum Engine {
         case .video:
             // Always the best YouTube stream (resolution, frame rate, then the best codec);
             // SDR preferred over HDR so colours stay right in Premiere and QuickTime.
-            // "Lisible partout" converts this same file afterwards.
+            // "Universel" converts this same file afterwards.
             args += ["-f", "bv*+ba/b", "-S", "res\(cap),fps,+hdr", "--merge-output-format", "mkv"]
             if !compatible { args += ["--remux-video", "mkv"] }   // "Brut" always gives a .MKV
         case .audio:
