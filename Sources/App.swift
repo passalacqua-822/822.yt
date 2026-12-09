@@ -166,7 +166,7 @@ final class Downloader: ObservableObject {
                 info = i
                 quality = .best
                 phase = .ready
-                loadThumbnail(i.thumbnailURL)
+                loadThumbnail(i)
             case .failure(let e):
                 phase = .empty
                 if e != .cancelled { analyseError = e.message }
@@ -174,12 +174,19 @@ final class Downloader: ObservableObject {
         }
     }
 
-    private func loadThumbnail(_ url: URL?) {
-        guard let url else { return }
+    /// Tries the thumbnails from best to smallest and keeps the first real one
+    /// (a missing size answers 404 with a small grey placeholder).
+    private func loadThumbnail(_ info: VideoInfo) {
+        let candidates = info.thumbnailCandidates.isEmpty ? [info.thumbnailURL].compactMap { $0 } : info.thumbnailCandidates
+        let key = info.url
         Task {
-            guard let (data, _) = try? await URLSession.shared.data(from: url),
-                  let img = NSImage(data: data) else { return }
-            if info?.thumbnailURL == url { thumbnail = img }
+            for url in candidates.prefix(12) {
+                guard let (data, response) = try? await URLSession.shared.data(from: url) else { continue }
+                if let http = response as? HTTPURLResponse, http.statusCode != 200 { continue }
+                guard let img = NSImage(data: data), img.size.width > 130 else { continue }
+                if self.info?.url == key { thumbnail = img }
+                return
+            }
         }
     }
 

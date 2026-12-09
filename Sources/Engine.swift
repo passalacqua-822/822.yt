@@ -237,6 +237,7 @@ struct VideoInfo: Equatable {
     var duration: Double
     var heights: [Int]          // available video heights, highest first
     var thumbnailURL: URL?
+    var thumbnailCandidates: [URL] = []   // best first; some of them do not exist on YouTube
     var isLive: Bool = false
     var formats: [FormatInfo] = []
 }
@@ -419,13 +420,22 @@ enum Engine {
         }
         if heights.isEmpty, let h = obj["height"] as? Int { heights.insert(h) }
 
-        // A JPEG thumbnail is the most reliable to display.
-        var thumb: URL?
+        // Thumbnails, best first. YouTube lists sizes that often do not exist for a given video
+        // (it then sends a grey placeholder), so the app tries them in order.
+        var candidates: [URL] = []
+        if let s = obj["thumbnail"] as? String, let u = URL(string: s) { candidates.append(u) }
         if let list = obj["thumbnails"] as? [[String: Any]] {
-            let jpgs = list.compactMap { $0["url"] as? String }.filter { $0.contains(".jpg") }
-            if let s = jpgs.last { thumb = URL(string: s) }
+            let sorted = list.sorted { (num($0["preference"]) ?? 0) > (num($1["preference"]) ?? 0) }
+            for t in sorted {
+                if let s = t["url"] as? String, let u = URL(string: s), !candidates.contains(u) { candidates.append(u) }
+            }
         }
-        if thumb == nil, let s = obj["thumbnail"] as? String { thumb = URL(string: s) }
+        if let id = obj["id"] as? String, (obj["extractor_key"] as? String) == "Youtube" {
+            for name in ["maxresdefault.jpg", "sddefault.jpg", "hqdefault.jpg", "mqdefault.jpg"] {
+                if let u = URL(string: "https://i.ytimg.com/vi/\(id)/\(name)"), !candidates.contains(u) { candidates.append(u) }
+            }
+        }
+        let thumb = candidates.first
 
         let info = VideoInfo(
             url: url,
@@ -433,6 +443,7 @@ enum Engine {
             duration: (obj["duration"] as? Double) ?? Double(obj["duration"] as? Int ?? 0),
             heights: heights.sorted(by: >),
             thumbnailURL: thumb,
+            thumbnailCandidates: candidates,
             isLive: (obj["is_live"] as? Bool) ?? false,
             formats: formats)
         return .success(info)
